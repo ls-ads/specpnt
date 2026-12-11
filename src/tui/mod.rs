@@ -33,7 +33,9 @@ use crate::{
 };
 use theme::Theme;
 
-const VIEWS: [&str; 5] = ["Requirements", "Decisions", "Roadmap", "Documents", "History"];
+const VIEWS: [&str; 6] = ["Requirements", "Decisions", "Roadmap", "Documents", "Areas", "History"];
+const AREAS_VIEW: usize = 4;
+const HISTORY_VIEW: usize = 5;
 const STATUS_FILTERS: [&str; 6] = ["all", "open", "proposed", "accepted", "built", "dropped"];
 const DECISION_FILTERS: [&str; 5] = ["all", "open", "proposed", "accepted", "superseded"];
 
@@ -43,6 +45,8 @@ enum Purpose {
     Drop(String),
     Revert(String),
     DeleteDocument(String),
+    Message,
+    Push,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +63,11 @@ enum Mode {
         purpose: Purpose,
     },
     Help,
+    /// A list to read, such as what check found; any key closes it.
+    Report {
+        title: String,
+        lines: Vec<(String, bool)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,11 +80,14 @@ enum Edit {
     Milestone(String),
     AddDocument,
     Document(String),
+    AddArea,
+    Area(String),
+    Project,
 }
 
 struct App {
     view: usize,
-    tables: [TableState; 5],
+    tables: [TableState; 6],
     snapshot: Snapshot,
     history: Vec<Revision>,
     seq: i64,
@@ -87,6 +99,19 @@ struct App {
     note: Option<(String, bool)>,
     scroll: u16,
     pending: Option<Edit>,
+    /// A count typed before a motion: `5j`, `12gg`, `3gt`.
+    count: Option<usize>,
+    /// `g` was pressed and waits for its second key.
+    g: bool,
+    /// Tab moves focus to the detail pane, where motions scroll.
+    detail_focus: bool,
+    /// The message for the next change, set with `m`.
+    message: String,
+    /// Ctrl-l asked for the screen to be drawn afresh.
+    redraw: bool,
+    /// Sizes from the last draw, for half pages and G in the detail.
+    list_height: usize,
+    detail_len: usize,
 }
 
 impl App {
@@ -105,6 +130,13 @@ impl App {
             note: None,
             scroll: 0,
             pending: None,
+            count: None,
+            g: false,
+            detail_focus: false,
+            message: String::new(),
+            redraw: false,
+            list_height: 10,
+            detail_len: 0,
         };
         app.reload(spec)?;
         Ok(app)
@@ -147,7 +179,6 @@ impl App {
                 name => r.status.name() == name,
             })
             .filter(|r| area.is_none_or(|a| a == r.area))
-            .filter(|r| self.matches_query(&[&r.id, &r.statement, &r.why, &r.note]))
             .collect()
     }
 
@@ -156,23 +187,15 @@ impl App {
             .decisions
             .iter()
             .filter(|d| self.decision_filter == 0 || d.status.name() == DECISION_FILTERS[self.decision_filter])
-            .filter(|d| self.matches_query(&[&d.id, &d.title, &d.body]))
             .collect()
     }
 
     fn documents(&self) -> Vec<&Document> {
-        self.snapshot
-            .documents
-            .iter()
-            .filter(|d| self.matches_query(&[&d.slug, &d.title, &d.body]))
-            .collect()
+        self.snapshot.documents.iter().collect()
     }
 
     fn revisions(&self) -> Vec<&Revision> {
-        self.history
-            .iter()
-            .filter(|r| self.matches_query(&[&r.key, &r.message, &r.actor, &r.kind]))
-            .collect()
+        self.history.iter().collect()
     }
 
     fn len(&self, view: usize) -> usize {
@@ -181,7 +204,82 @@ impl App {
             1 => self.decisions().len(),
             2 => self.snapshot.milestones.len(),
             3 => self.documents().len(),
+            AREAS_VIEW => self.snapshot.areas.len(),
             _ => self.revisions().len(),
+        }
+    }
+
+    /// The rows of this view that the find query matches, in order.
+    fn matching(&self) -> Vec<usize> {
+        if self.query.is_empty() {
+            return Vec::new();
+        }
+        let hits: Vec<bool> = match self.view {
+            0 => self
+                .requirements()
+                .iter()
+                .map(|r| self.matches_query(&[&r.id, &r.statement, &r.why, &r.note]))
+                .collect(),
+            1 => self
+                .decisions()
+                .iter()
+                .map(|d| self.matches_query(&[&d.id, &d.title, &d.body]))
+                .collect(),
+            2 => self
+                .snapshot
+                .milestones
+                .iter()
+                .map(|m| self.matches_query(&[&m.id, &m.title, &m.goal, &m.body]))
+                .collect(),
+            3 => self
+                .documents()
+                .iter()
+                .map(|d| self.matches_query(&[&d.slug, &d.title, &d.body]))
+                .collect(),
+            AREAS_VIEW => self
+                .snapshot
+                .areas
+                .iter()
+                .map(|a| self.matches_query(&[&a.code, &a.title, &a.about]))
+                .collect(),
+            _ => self
+                .revisions()
+                .iter()
+                .map(|r| self.matches_query(&[&r.key, &r.message, &r.actor, &r.kind]))
+                .collect(),
+        };
+        hits.iter()
+            .enumerate()
+            .filter(|(_, hit)| **hit)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Move to the next (or previous) row the query matches, from `from`,
+    /// wrapping round; `n` and `N`.
+    fn find(&mut self, from: usize, forward: bool) {
+        let rows = self.matching();
+        let found = if forward {
+            rows.iter().find(|&&i| i >= from).or(rows.first())
+        } else {
+            rows.iter().rev().find(|&&i| i <= from).or(rows.last())
+        };
+        match found.copied() {
+            Some(i) => {
+                self.tables[self.view].select(Some(i));
+                self.scroll = 0;
+            }
+            None if !self.query.is_empty() => self.warn(format!("nothing here matches “{}”", self.query)),
+            None => {}
+        }
+    }
+
+    /// Select row `i` of this view, kept within the list.
+    fn select(&mut self, i: usize) {
+        let len = self.len(self.view);
+        if len > 0 {
+            self.tables[self.view].select(Some(i.min(len - 1)));
+            self.scroll = 0;
         }
     }
 
@@ -205,6 +303,10 @@ impl App {
         self.selected().and_then(|i| self.documents().get(i).copied())
     }
 
+    fn selected_area(&self) -> Option<&Area> {
+        self.selected().and_then(|i| self.snapshot.areas.get(i))
+    }
+
     fn selected_revision(&self) -> Option<&Revision> {
         self.selected().and_then(|i| self.revisions().get(i).copied())
     }
@@ -216,6 +318,7 @@ impl App {
             1 => self.selected_decision().map(|d| (DECISION, d.id.clone())),
             2 => self.selected_milestone().map(|m| (MILESTONE, m.id.clone())),
             3 => self.selected_document().map(|d| (DOCUMENT, d.slug.clone())),
+            AREAS_VIEW => self.selected_area().map(|a| (AREA, a.code.clone())),
             _ => None,
         }
     }
@@ -223,6 +326,7 @@ impl App {
     fn switch(&mut self, view: usize) {
         self.view = view;
         self.scroll = 0;
+        self.detail_focus = false;
     }
 
     fn tell(&mut self, text: impl Into<String>) {
@@ -255,10 +359,14 @@ pub fn run(spec: &mut Spec) -> Result<()> {
             if spec.store.last_seq()? != app.seq {
                 app.reload(spec)?;
             }
+            if std::mem::take(&mut app.redraw) {
+                terminal.clear()?;
+            }
             terminal.draw(|frame| draw(frame, &mut app, &theme))?;
             if let Some(edit) = app.pending.take() {
                 ratatui::restore();
-                let result = run_edit(spec, &edit);
+                let message = std::mem::take(&mut app.message);
+                let result = run_edit(spec, &edit, &message);
                 terminal = ratatui::init();
                 match result {
                     Ok(Some(text)) => app.tell(text),
@@ -286,7 +394,8 @@ pub fn run(spec: &mut Spec) -> Result<()> {
 
 /// Run a tool as a change by the person at the viewer, and say what came of it.
 fn act(app: &mut App, spec: &mut Spec, name: &str, args: Value) {
-    match spec.change("", |spec| tools::call(spec, name, &args)) {
+    let message = std::mem::take(&mut app.message);
+    match spec.change(&message, |spec| tools::call(spec, name, &args)) {
         Ok((_, outcome)) => {
             let mut text = if outcome.changes.is_empty() {
                 "nothing changed".to_string()
@@ -315,7 +424,7 @@ fn handle(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
         return Ok(false);
     }
     match app.mode.clone() {
-        Mode::Help => app.mode = Mode::Normal,
+        Mode::Help | Mode::Report { .. } => app.mode = Mode::Normal,
         Mode::Search(mut text) => match key.code {
             KeyCode::Esc => {
                 app.query.clear();
@@ -331,7 +440,9 @@ fn handle(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
                 text.push(c);
                 app.query = text.clone();
                 app.mode = Mode::Search(text);
-                app.tables[app.view].select(Some(0));
+                // Find as you type, from the row you were on.
+                let from = app.selected().unwrap_or(0);
+                app.find(from, true);
             }
             _ => {}
         },
@@ -346,6 +457,14 @@ fn handle(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
                 match purpose {
                     Purpose::Built(id) => act(app, spec, "build", json!({"ids": [id], "note": text})),
                     Purpose::Drop(id) => act(app, spec, "drop", json!({"ids": [id], "reason": text})),
+                    Purpose::Message => {
+                        app.message = text.trim().to_string();
+                        if app.message.is_empty() {
+                            app.tell("no message: the next change says what it did");
+                        } else {
+                            app.tell("the next change carries this message");
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -365,6 +484,7 @@ fn handle(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
                 match purpose {
                     Purpose::Revert(revision) => act(app, spec, "revert", json!({"revision": revision})),
                     Purpose::DeleteDocument(slug) => act(app, spec, "remove_document", json!({"slug": slug})),
+                    Purpose::Push => sync(app, spec, true),
                     _ => {}
                 }
             } else {
@@ -376,39 +496,140 @@ fn handle(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
     Ok(true)
 }
 
+/// Commit the spec's files now, and push them when asked: the `sync`
+/// operation, as the CLI and MCP run it (convention 11.6).
+fn sync(app: &mut App, spec: &mut Spec, push: bool) {
+    let message = std::mem::take(&mut app.message);
+    let mut args = json!({"push": push});
+    if !message.is_empty() {
+        args["message"] = json!(message);
+    }
+    match tools::run(spec, "sync", &args) {
+        Ok(value) => {
+            let commit = value["changed"]["commit"].as_str().map(str::to_string);
+            let pushed = value["result"]["pushed"].as_bool().unwrap_or(false);
+            let mut text = match commit {
+                Some(commit) => format!("committed {commit}"),
+                None => "nothing to commit".to_string(),
+            };
+            if pushed {
+                text.push_str(" · pushed");
+            }
+            app.tell(text);
+        }
+        Err(error) => app.warn(format!("{error:#}")),
+    }
+}
+
+/// Run `check` and show what it found.
+fn check(app: &mut App, spec: &mut Spec) {
+    match tools::call(spec, "check", &json!({})) {
+        Ok(value) => {
+            let findings = value["findings"].as_array().cloned().unwrap_or_default();
+            if findings.is_empty() {
+                app.tell("check: nothing to report");
+                return;
+            }
+            let lines = findings
+                .iter()
+                .map(|f| {
+                    let level = f["level"].as_str().unwrap_or("");
+                    let text = format!(
+                        "{level:<8} {:<10} {}",
+                        f["key"].as_str().unwrap_or(""),
+                        f["message"].as_str().unwrap_or("")
+                    );
+                    (text, level == "error")
+                })
+                .collect();
+            app.mode = Mode::Report {
+                title: format!("Check · {} errors", value["errors"]),
+                lines,
+            };
+        }
+        Err(error) => app.warn(format!("{error:#}")),
+    }
+}
+
+/// The keys of the normal mode: the family's (convention 11.3 and 11.4)
+/// and this viewer's own.
 fn normal_key(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     app.note = None;
-    let table = &mut app.tables[app.view];
+    let count = app.count.take();
+    let n = count.unwrap_or(1);
+    let at = app.selected().unwrap_or(0);
+
+    // The second key of `gg`, `gt` and `gT`, with any count typed before g.
+    if std::mem::take(&mut app.g) {
+        match key.code {
+            KeyCode::Char('g') if app.detail_focus => app.scroll = 0,
+            KeyCode::Char('g') => app.select(count.map_or(0, |c| c - 1)),
+            KeyCode::Char('t') => match count {
+                Some(c) if c <= VIEWS.len() => app.switch(c - 1),
+                Some(_) => app.warn(format!("there are {} views", VIEWS.len())),
+                None => app.switch((app.view + 1) % VIEWS.len()),
+            },
+            KeyCode::Char('T') => app.switch((app.view + VIEWS.len() * n - n) % VIEWS.len()),
+            _ => {}
+        }
+        return Ok(true);
+    }
+
     match key.code {
+        KeyCode::Char(c @ '1'..='9') if !control => {
+            app.count = Some(count.unwrap_or(0) * 10 + usize::from(c as u8 - b'0'));
+        }
+        // 0 extends a count; alone it is a motion, to the top.
+        KeyCode::Char('0') if count.is_some() => app.count = count.map(|c| c * 10),
+        KeyCode::Char('0') => app.select(0),
+        KeyCode::Char('g') => {
+            app.g = true;
+            app.count = count;
+        }
         KeyCode::Char('q') => return Ok(false),
-        KeyCode::Esc if !app.query.is_empty() => app.query.clear(),
-        KeyCode::Esc => return Ok(false),
+        KeyCode::Esc => app.query.clear(),
         KeyCode::Char('?') => app.mode = Mode::Help,
-        KeyCode::Char(c @ '1'..='5') => app.switch(usize::from(c as u8 - b'1')),
-        KeyCode::Tab => app.switch((app.view + 1) % VIEWS.len()),
-        KeyCode::BackTab => app.switch((app.view + VIEWS.len() - 1) % VIEWS.len()),
-        KeyCode::Char('d') if control => app.scroll = app.scroll.saturating_add(10),
-        KeyCode::Char('u') if control => app.scroll = app.scroll.saturating_sub(10),
-        KeyCode::Char('J') | KeyCode::PageDown => app.scroll = app.scroll.saturating_add(3),
-        KeyCode::Char('K') | KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(3),
-        KeyCode::Down | KeyCode::Char('j') => {
-            table.select_next();
-            app.scroll = 0;
+        KeyCode::Tab | KeyCode::BackTab => app.detail_focus = !app.detail_focus,
+        KeyCode::Char('l') if control => {
+            match spec.refresh() {
+                Ok(0) => app.tell("read again"),
+                Ok(n) => app.tell(format!("read again; {n} revisions came in from the journal")),
+                Err(error) => app.warn(format!("{error:#}")),
+            }
+            app.reload(spec)?;
+            app.redraw = true;
         }
-        KeyCode::Up | KeyCode::Char('k') => {
-            table.select_previous();
-            app.scroll = 0;
+        KeyCode::Char('d') if control => {
+            let half = app.list_height.max(2) / 2;
+            if app.detail_focus {
+                app.scroll = app.scroll.saturating_add(half as u16);
+            } else {
+                app.select(at + half);
+            }
         }
-        KeyCode::Char('g') | KeyCode::Home => {
-            table.select_first();
-            app.scroll = 0;
+        KeyCode::Char('u') if control => {
+            let half = app.list_height.max(2) / 2;
+            if app.detail_focus {
+                app.scroll = app.scroll.saturating_sub(half as u16);
+            } else {
+                app.select(at.saturating_sub(half));
+            }
         }
-        KeyCode::Char('G') | KeyCode::End => {
-            table.select_last();
-            app.scroll = 0;
+        KeyCode::Char('J') | KeyCode::PageDown => app.scroll = app.scroll.saturating_add(3 * n as u16),
+        KeyCode::Char('K') | KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(3 * n as u16),
+        KeyCode::Down | KeyCode::Char('j') if app.detail_focus => app.scroll = app.scroll.saturating_add(n as u16),
+        KeyCode::Up | KeyCode::Char('k') if app.detail_focus => app.scroll = app.scroll.saturating_sub(n as u16),
+        KeyCode::Down | KeyCode::Char('j') => app.select(at + n),
+        KeyCode::Up | KeyCode::Char('k') => app.select(at.saturating_sub(n)),
+        KeyCode::Home => app.select(0),
+        KeyCode::Char('G') if app.detail_focus => {
+            app.scroll = app.detail_len.saturating_sub(app.list_height).min(u16::MAX as usize) as u16;
         }
-        KeyCode::Char('/') => app.mode = Mode::Search(app.query.clone()),
+        KeyCode::Char('G') | KeyCode::End => app.select(count.map_or(usize::MAX, |c| c - 1)),
+        KeyCode::Char('/') => app.mode = Mode::Search(String::new()),
+        KeyCode::Char('n') => app.find(at + 1, true),
+        KeyCode::Char('N') => app.find(at.saturating_sub(1), false),
         KeyCode::Char('f') if app.view == 0 => {
             app.status_filter = (app.status_filter + 1) % STATUS_FILTERS.len();
             app.tables[0].select(Some(0));
@@ -431,18 +652,22 @@ fn normal_key(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
                 app.tables[0].select(Some(0));
             }
         }
-        KeyCode::Char('r') => match spec.refresh() {
-            Ok(n) => app.tell(format!("refreshed; {n} revisions came in from the journal")),
-            Err(error) => app.warn(format!("{error:#}")),
-        },
-        KeyCode::Char('s') => match spec
-            .render(false, false)
-            .and_then(|_| spec.commit_owned("Update the spec"))
-        {
-            Ok(Some(commit)) => app.tell(format!("committed {commit}")),
-            Ok(None) => app.tell("nothing to commit"),
-            Err(error) => app.warn(format!("{error:#}")),
-        },
+        KeyCode::Char('s') => sync(app, spec, false),
+        KeyCode::Char('S') => {
+            app.mode = Mode::Confirm {
+                prompt: "commit the spec's files and push them to its remote? y/n".into(),
+                purpose: Purpose::Push,
+            }
+        }
+        KeyCode::Char('c') => check(app, spec),
+        KeyCode::Char('m') => {
+            app.mode = Mode::Input {
+                prompt: "message for the next change: ".into(),
+                text: app.message.clone(),
+                purpose: Purpose::Message,
+            }
+        }
+        KeyCode::Char('E') => app.pending = Some(Edit::Project),
         KeyCode::Char('a') => {
             app.pending = Some(match app.view {
                 0 => Edit::AddRequirement(
@@ -454,15 +679,17 @@ fn normal_key(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
                 1 => Edit::AddDecision,
                 2 => Edit::AddMilestone,
                 3 => Edit::AddDocument,
+                AREAS_VIEW => Edit::AddArea,
                 _ => return Ok(true),
             })
         }
-        KeyCode::Char('e') | KeyCode::Enter if app.view < 4 => {
+        KeyCode::Char('e') | KeyCode::Enter if app.view < HISTORY_VIEW => {
             app.pending = match app.view {
                 0 => app.selected_requirement().map(|r| Edit::Requirement(r.id.clone())),
                 1 => app.selected_decision().map(|d| Edit::Decision(d.id.clone())),
                 2 => app.selected_milestone().map(|m| Edit::Milestone(m.id.clone())),
-                _ => app.selected_document().map(|d| Edit::Document(d.slug.clone())),
+                3 => app.selected_document().map(|d| Edit::Document(d.slug.clone())),
+                _ => app.selected_area().map(|a| Edit::Area(a.code.clone())),
             }
         }
         KeyCode::Char('A') => match app.view {
@@ -510,13 +737,13 @@ fn normal_key(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
         KeyCode::Char('x') if app.view == 3 => {
             if let Some(d) = app.selected_document() {
                 app.mode = Mode::Confirm {
-                    prompt: format!("delete {}? (its history stays) y/n", render::path_of(&d.slug)),
+                    prompt: format!("remove {}? (its history stays) y/n", render::path_of(&d.slug)),
                     purpose: Purpose::DeleteDocument(d.slug.clone()),
                 };
             }
         }
         KeyCode::Char('u') => {
-            let target = if app.view == 4 {
+            let target = if app.view == HISTORY_VIEW {
                 app.selected_revision().cloned()
             } else {
                 app.selected_item()
@@ -562,7 +789,7 @@ fn changed(args: &mut Map<String, Value>, key: &str, before: &str, after: Option
 type Fields = Vec<(&'static str, String)>;
 
 /// Open the person's editor on a form for `edit`, then apply what they saved.
-fn run_edit(spec: &mut Spec, edit: &Edit) -> Result<Option<String>> {
+fn run_edit(spec: &mut Spec, edit: &Edit, message: &str) -> Result<Option<String>> {
     let snapshot = spec.snapshot()?;
     let (heading, fields, sections): (String, Fields, Fields) = match edit {
         Edit::AddRequirement(area) => (
@@ -648,7 +875,7 @@ fn run_edit(spec: &mut Spec, edit: &Edit) -> Result<Option<String>> {
             vec![
                 ("slug", String::new()),
                 ("title", String::new()),
-                ("order", String::new()),
+                ("position", String::new()),
                 ("when", String::new()),
             ],
             vec![("body", String::new())],
@@ -659,12 +886,37 @@ fn run_edit(spec: &mut Spec, edit: &Edit) -> Result<Option<String>> {
                 render::path_of(&d.slug),
                 vec![
                     ("title", d.title.clone()),
-                    ("order", d.position.map(|p| p.to_string()).unwrap_or_default()),
+                    ("position", d.position.map(|p| p.to_string()).unwrap_or_default()),
                     ("when", d.when.clone()),
                 ],
                 vec![("body", d.body.clone())],
             )
         }
+        Edit::AddArea => (
+            "a new area (code: capitals, used in its requirements' IDs)".into(),
+            vec![
+                ("code", String::new()),
+                ("title", String::new()),
+                ("position", String::new()),
+            ],
+            vec![("about", String::new())],
+        ),
+        Edit::Area(code) => {
+            let a = snapshot.area(code).ok_or_else(|| anyhow!("{code} is gone"))?;
+            (
+                format!("area {}", a.code),
+                vec![("title", a.title.clone()), ("position", a.position.to_string())],
+                vec![("about", a.about.clone())],
+            )
+        }
+        Edit::Project => (
+            "the project".into(),
+            vec![
+                ("name", snapshot.project.name.clone()),
+                ("owner", snapshot.project.owner.clone()),
+            ],
+            vec![],
+        ),
     };
     let template = form::write(&heading, &fields, &sections);
     let saved = match editor::edit(&template, ".md") {
@@ -767,7 +1019,7 @@ fn run_edit(spec: &mut Spec, edit: &Edit) -> Result<Option<String>> {
             changed(&mut args, "title", &existing.title, field(&f, "title"));
             changed(&mut args, "when", &existing.when, field(&f, "when"));
             changed(&mut args, "body", &existing.body, section(&f, "body"));
-            let order = field(&f, "order").unwrap_or_default();
+            let order = field(&f, "position").unwrap_or_default();
             let position = order.trim().parse::<i64>().ok();
             if position != existing.position && (position.is_some() || order.trim().is_empty()) {
                 args.insert("position".into(), json!(position));
@@ -777,8 +1029,35 @@ fn run_edit(spec: &mut Spec, edit: &Edit) -> Result<Option<String>> {
             }
             ("set_document", args)
         }
+        Edit::AddArea | Edit::Area(_) => {
+            let existing = match edit {
+                Edit::Area(code) => snapshot.area(code).cloned(),
+                _ => None,
+            };
+            let mut args = Map::new();
+            let code = match &existing {
+                Some(a) => a.code.clone(),
+                None => field(&f, "code").unwrap_or_default(),
+            };
+            args.insert("code".into(), json!(code));
+            let before = existing.clone().unwrap_or_default();
+            changed(&mut args, "title", &before.title, field(&f, "title"));
+            changed(&mut args, "about", &before.about, section(&f, "about"));
+            if let Some(position) = field(&f, "position").and_then(|p| p.trim().parse::<i64>().ok())
+                && (existing.is_none() || position != before.position)
+            {
+                args.insert("position".into(), json!(position));
+            }
+            (if existing.is_some() { "edit_area" } else { "add_area" }, args)
+        }
+        Edit::Project => {
+            let mut args = Map::new();
+            changed(&mut args, "name", &snapshot.project.name, field(&f, "name"));
+            changed(&mut args, "owner", &snapshot.project.owner, field(&f, "owner"));
+            ("set_project", args)
+        }
     };
-    let (_, outcome) = spec.change("", |spec| tools::call(spec, name, &Value::Object(args)))?;
+    let (_, outcome) = spec.change(message, |spec| tools::call(spec, name, &Value::Object(args)))?;
     if outcome.changes.is_empty() {
         return Ok(None);
     }
@@ -836,6 +1115,9 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
     };
     draw_list(frame, app, theme, list);
     let lines = detail_lines(app, theme);
+    app.list_height = usize::from(list.height.saturating_sub(3));
+    app.detail_len = lines.len();
+    let detail_border = if app.detail_focus { theme.mauve } else { theme.surface2 };
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -843,7 +1125,7 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
             .block(
                 Block::new()
                     .borders(Borders::ALL)
-                    .border_style(Style::new().fg(theme.surface2))
+                    .border_style(Style::new().fg(detail_border))
                     .title("Detail"),
             ),
         detail,
@@ -864,25 +1146,47 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
         _ => match &app.note {
             Some((text, true)) => Line::styled(text.clone(), Style::new().fg(theme.red)),
             Some((text, false)) => Line::styled(text.clone(), Style::new().fg(theme.green)),
-            None => Line::styled(keys_hint(app.view), Style::new().fg(theme.overlay)),
+            None => {
+                // What is waiting: a count, a g, a message for the next change.
+                let mut waiting = String::new();
+                if let Some(c) = app.count {
+                    waiting.push_str(&c.to_string());
+                }
+                if app.g {
+                    waiting.push('g');
+                }
+                let mut spans = Vec::new();
+                if !waiting.is_empty() {
+                    spans.push(Span::styled(format!("{waiting}  "), Style::new().fg(theme.mauve)));
+                }
+                if !app.message.is_empty() {
+                    spans.push(Span::styled(
+                        format!("next change: “{}”  ", app.message),
+                        Style::new().fg(theme.peach),
+                    ));
+                }
+                spans.push(Span::styled(keys_hint(app.view), Style::new().fg(theme.overlay)));
+                Line::from(spans)
+            }
         },
     };
     frame.render_widget(Paragraph::new(footer), foot);
 
-    if app.mode == Mode::Help {
-        draw_help(frame, theme);
+    match &app.mode {
+        Mode::Help => draw_help(frame, theme),
+        Mode::Report { title, lines } => draw_report(frame, theme, title, lines),
+        _ => {}
     }
 }
 
 fn keys_hint(view: usize) -> &'static str {
     match view {
-        0 => {
-            "jk move  / find  f status  [] area  a add  e edit  A accept  B built  D drop  p priority  u undo  ? keys  q quit"
-        }
-        1 => "jk move  / find  f status  a add  e edit  A accept  u undo  ? keys  q quit",
-        2 => "jk move  a add  e edit  u undo  ? keys  q quit",
-        3 => "jk move  / find  a add  e edit  x delete  u undo  J/K scroll  ? keys  q quit",
-        _ => "jk move  / find  u undo the selected revision  ? keys  q quit",
+        0 => "gt view  / find  f status  [] area  a add  e edit  A accept  B build  D drop  p priority  u undo  ? keys",
+        1 => "gt view  / find  f status  a add  e edit  A accept  u undo  ? keys  q quit",
+        2 => "gt view  / find  a add  e edit  u undo  ? keys  q quit",
+        3 => "gt view  / find  a add  e edit  x remove  u undo  Tab detail  ? keys  q quit",
+        AREAS_VIEW => "gt view  / find  a add  e edit  E project  u undo  ? keys  q quit",
+        _ => "gt view  / find  u undo the selected revision  ? keys  q quit",
     }
 }
 
@@ -1000,6 +1304,28 @@ fn draw_list(frame: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
                 })
                 .collect(),
         ),
+        AREAS_VIEW => (
+            vec!["Code", "Built", "Title"],
+            vec![Constraint::Length(8), Constraint::Length(8), Constraint::Min(10)],
+            app.snapshot
+                .areas
+                .iter()
+                .map(|a| {
+                    let in_it: Vec<&Requirement> = app
+                        .snapshot
+                        .requirements
+                        .iter()
+                        .filter(|r| r.area == a.code && r.status != Status::Dropped)
+                        .collect();
+                    let built = in_it.iter().filter(|r| r.status == Status::Built).count();
+                    Row::new(vec![
+                        Cell::from(a.code.clone()).style(Style::new().fg(theme.text)),
+                        Cell::from(format!("{built}/{}", in_it.len())).style(Style::new().fg(theme.teal)),
+                        Cell::from(a.title.clone()),
+                    ])
+                })
+                .collect(),
+        ),
         _ => (
             vec!["Time", "By", "Change"],
             vec![Constraint::Length(16), Constraint::Length(4), Constraint::Min(10)],
@@ -1024,13 +1350,14 @@ fn draw_list(frame: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
         title.push_str(&format!(" · “{}”", app.query));
     }
     let empty = rows.is_empty();
+    let border = if app.detail_focus { theme.surface2 } else { theme.mauve };
     let table = Table::new(rows, widths)
         .header(Row::new(header).style(header_style))
-        .row_highlight_style(theme.cursor_style(true))
+        .row_highlight_style(theme.cursor_style(!app.detail_focus))
         .block(
             Block::new()
                 .borders(Borders::ALL)
-                .border_style(Style::new().fg(theme.mauve))
+                .border_style(Style::new().fg(border))
                 .title(title),
         );
     frame.render_stateful_widget(table, area, &mut app.tables[app.view]);
@@ -1040,7 +1367,8 @@ fn draw_list(frame: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
             0 => "No requirements here: `a` adds one, `f` changes the filter.",
             1 => "No decisions here: `a` records one.",
             2 => "No milestones yet: `a` adds one.",
-            3 => "Nothing matches.",
+            3 => "No documents yet: `a` adds one.",
+            AREAS_VIEW => "No areas yet: `a` adds one.",
             _ => "Nothing recorded yet.",
         };
         let inner = Rect {
@@ -1238,6 +1566,35 @@ fn detail_lines<'a>(app: &App, theme: &Theme) -> Vec<Line<'a>> {
             }
             lines
         }
+        AREAS_VIEW => {
+            let Some(a) = app.selected_area() else {
+                return Vec::new();
+            };
+            let mut lines = vec![
+                Line::styled(
+                    format!("{} — {}", a.code, a.title),
+                    Style::new().fg(theme.mauve).add_modifier(Modifier::BOLD),
+                ),
+                label(theme, "position", a.position.to_string()),
+            ];
+            if !a.about.is_empty() {
+                lines.extend(paragraph_lines(theme, "About", &a.about));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled("Requirements", Style::new().fg(theme.mauve)));
+            for r in s.requirements.iter().filter(|r| r.area == a.code) {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{:<10}", r.id), Style::new().fg(theme.text)),
+                    Span::styled(
+                        format!("{:<9}", r.status.name()),
+                        Style::new().fg(status_color(theme, r.status)),
+                    ),
+                    Span::styled(r.statement.clone(), Style::new().fg(theme.subtext)),
+                ]));
+            }
+            lines.extend(history_lines(theme, app, AREA, &a.code));
+            lines
+        }
         _ => {
             let Some(r) = app.selected_revision() else {
                 return Vec::new();
@@ -1287,33 +1644,30 @@ fn detail_lines<'a>(app: &App, theme: &Theme) -> Vec<Line<'a>> {
 
 fn draw_help(frame: &mut Frame, theme: &Theme) {
     let text = "\
-1-5 Tab      views: requirements, decisions, roadmap, documents, history
-j k g G      move;  J K  Ctrl-d Ctrl-u  scroll the detail
-/            find in this view (Enter keeps it, Esc clears it)
-f            requirements: all, open, proposed, accepted, built, dropped
-[ ]          requirements: one area at a time
+gt gT  Ngt   next and previous view; view N (1 requirements … 6 history)
+j k  gg G    move; with a count: 5j, 12gg, 3G;  0  the top
+Ctrl-d Ctrl-u  half a page;  Tab Shift-Tab  list or detail pane
+J K          scroll the detail
+/  n N       find in this view, next and previous match; Esc clears
+f  [ ]       requirements: by status; one area at a time
 a            add, in your editor ($VISUAL or $EDITOR)
-e  Enter     edit the selected item in your editor
+e  Enter     edit the selected item in your editor;  E  the project
 A            accept the requirement or decision
 B            mark the requirement built, saying what proves it
-D            drop the requirement, saying why
-P  p         put back to proposed; next priority
-x            delete the document (its history stays)
-u            undo: the selected item's last change, or the selected revision
-s            commit the spec's files now
-r            read the journal again (after a git pull)
-q  Esc       quit
+D  P  p      drop it, saying why; back to proposed; next priority
+x            remove the document (its history stays)
+u            undo: the selected item's last change, or the revision
+m            set the message for the next change
+c            check the spec
+s  S         commit the spec's files now; commit and push
+Ctrl-l       redraw and read the spec again
+?            these keys;  q  Ctrl-c  quit
 
 Every change is a revision: who made it, and what it was before.";
     let area = frame.area();
     let width = 78.min(area.width.saturating_sub(2));
-    let height = 22.min(area.height.saturating_sub(2));
-    let rect = Rect {
-        x: area.x + (area.width.saturating_sub(width)) / 2,
-        y: area.y + (area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    };
+    let height = 24.min(area.height.saturating_sub(2));
+    let rect = centred(area, width, height);
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(text).style(Style::new().fg(theme.text)).block(
@@ -1321,6 +1675,38 @@ Every change is a revision: who made it, and what it was before.";
                 .borders(Borders::ALL)
                 .border_style(Style::new().fg(theme.mauve))
                 .title("Keys"),
+        ),
+        rect,
+    );
+}
+
+fn centred(area: Rect, width: u16, height: u16) -> Rect {
+    Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    }
+}
+
+/// A list to read over the views, such as what check found.
+fn draw_report(frame: &mut Frame, theme: &Theme, title: &str, lines: &[(String, bool)]) {
+    let area = frame.area();
+    let width = 100.min(area.width.saturating_sub(2));
+    let height = (lines.len() as u16 + 3).min(area.height.saturating_sub(2));
+    let rect = centred(area, width, height);
+    let text: Vec<Line> = lines
+        .iter()
+        .map(|(l, error)| Line::styled(l.clone(), Style::new().fg(if *error { theme.red } else { theme.text })))
+        .chain([Line::styled("any key closes", Style::new().fg(theme.overlay))])
+        .collect();
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(text).wrap(Wrap { trim: false }).block(
+            Block::new()
+                .borders(Borders::ALL)
+                .border_style(Style::new().fg(theme.mauve))
+                .title(title.to_string()),
         ),
         rect,
     );
@@ -1393,6 +1779,111 @@ mod tests {
         assert_eq!(spec.requirement("SAFE-001").unwrap().status, Status::Accepted);
         assert_eq!(spec.history(None, Some("SAFE-001"), 1).unwrap()[0].actor, "tui");
         assert!(!handle(&mut app, &mut spec, key('q')).unwrap());
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// The family keys (convention 11.3 and 11.4, VIEW-003) and the actions
+    /// the viewer lacked (VIEW-004).
+    #[test]
+    fn family_keys_move_and_the_viewer_runs_every_action() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.add_area("CORE", "core", "", None)?;
+            for statement in ["One.", "Two.", "Three needle.", "Four.", "Five needle."] {
+                s.add_requirement(NewRequirement {
+                    area: "SAFE".into(),
+                    statement: statement.into(),
+                    ..Default::default()
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        spec.actor = "tui".into();
+        let mut app = App::new(&spec).unwrap();
+        fn press(app: &mut App, spec: &mut Spec, keys: &str) {
+            for c in keys.chars() {
+                handle(app, spec, KeyEvent::from(KeyCode::Char(c))).unwrap();
+            }
+        }
+        // Digits are counts; gg and G take them; 0 alone goes to the top.
+        press(&mut app, &mut spec, "3j");
+        assert_eq!(app.selected(), Some(3));
+        press(&mut app, &mut spec, "2gg");
+        assert_eq!(app.selected(), Some(1));
+        press(&mut app, &mut spec, "G");
+        assert_eq!(app.selected(), Some(4));
+        press(&mut app, &mut spec, "0");
+        assert_eq!(app.selected(), Some(0));
+        // gt, gT and Ngt change views; digits alone do not.
+        press(&mut app, &mut spec, "gt");
+        assert_eq!(app.view, 1);
+        press(&mut app, &mut spec, "gT");
+        assert_eq!(app.view, 0);
+        press(&mut app, &mut spec, "5gt");
+        assert_eq!(app.view, AREAS_VIEW);
+        press(&mut app, &mut spec, "1gt");
+        assert_eq!(app.view, 0);
+        // Find moves to a match without hiding the rest; n and N go on.
+        press(&mut app, &mut spec, "/needle");
+        handle(&mut app, &mut spec, KeyEvent::from(KeyCode::Enter)).unwrap();
+        assert_eq!((app.selected(), app.len(0)), (Some(2), 5));
+        press(&mut app, &mut spec, "n");
+        assert_eq!(app.selected(), Some(4));
+        press(&mut app, &mut spec, "n");
+        assert_eq!(app.selected(), Some(2));
+        press(&mut app, &mut spec, "N");
+        assert_eq!(app.selected(), Some(4));
+        // Tab moves focus to the detail, where j scrolls instead of moving.
+        handle(&mut app, &mut spec, KeyEvent::from(KeyCode::Tab)).unwrap();
+        press(&mut app, &mut spec, "j");
+        assert_eq!((app.selected(), app.scroll), (Some(4), 1));
+        handle(&mut app, &mut spec, KeyEvent::from(KeyCode::BackTab)).unwrap();
+        // Ctrl-l reads the spec again and asks for a fresh screen.
+        handle(
+            &mut app,
+            &mut spec,
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+        )
+        .unwrap();
+        assert!(app.redraw);
+        // m sets the next change's message, which the change then carries.
+        press(&mut app, &mut spec, "m");
+        press(&mut app, &mut spec, "Settled in review");
+        handle(&mut app, &mut spec, KeyEvent::from(KeyCode::Enter)).unwrap();
+        press(&mut app, &mut spec, "A");
+        let last = &spec.history(None, None, 1).unwrap()[0];
+        assert_eq!(
+            (last.key.as_str(), last.message.as_str()),
+            ("SAFE-005", "accept SAFE-005 — Settled in review")
+        );
+        assert!(app.message.is_empty());
+        // c runs check; an area without requirements is reported.
+        press(&mut app, &mut spec, "c");
+        assert!(matches!(&app.mode, Mode::Report { lines, .. } if lines.iter().any(|(l, _)| l.contains("CORE"))));
+        press(&mut app, &mut spec, "x");
+        assert_eq!(app.mode, Mode::Normal);
+        // Areas have a view and are added and edited there; E edits the project.
+        press(&mut app, &mut spec, "5gt");
+        press(&mut app, &mut spec, "a");
+        assert_eq!(app.pending.take(), Some(Edit::AddArea));
+        press(&mut app, &mut spec, "e");
+        assert!(matches!(app.pending.take(), Some(Edit::Area(_))));
+        press(&mut app, &mut spec, "E");
+        assert_eq!(app.pending.take(), Some(Edit::Project));
+        // S asks before it pushes; s commits, here with nothing to commit.
+        press(&mut app, &mut spec, "S");
+        assert!(matches!(
+            app.mode,
+            Mode::Confirm {
+                purpose: Purpose::Push,
+                ..
+            }
+        ));
+        press(&mut app, &mut spec, "n");
+        assert_eq!(app.mode, Mode::Normal);
         std::fs::remove_dir_all(project).ok();
     }
 }
