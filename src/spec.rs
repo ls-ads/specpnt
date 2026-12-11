@@ -240,10 +240,10 @@ impl Spec {
         let mut spec = Spec {
             home,
             store,
-            owner_powers: actor != "mcp",
-            push_power: actor != "mcp",
-            content_power: actor != "mcp",
-            write_power: actor != "mcp",
+            owner_powers: !actor.starts_with("mcp"),
+            push_power: !actor.starts_with("mcp"),
+            content_power: !actor.starts_with("mcp"),
+            write_power: !actor.starts_with("mcp"),
             actor: actor.to_string(),
             batch: String::new(),
             message: String::new(),
@@ -603,6 +603,25 @@ impl Spec {
         self.record(kind, key, Some(serde_json::to_value(item)?), description)
     }
 
+    /// Under no power does an agent's work replace what the person wrote
+    /// or last edited (convention 9): over MCP, an item whose latest
+    /// revision is the person's (`cli` or `tui`) is not edited, replaced,
+    /// removed or reverted. Status changes and notes are not replacements.
+    fn keep_persons_work(&self, kind: &str, key: &str) -> Result<()> {
+        if !self.actor.starts_with("mcp") {
+            return Ok(());
+        }
+        if let Some(last) = self.store.revisions(Some(kind), Some(key), 1)?.first()
+            && matches!(last.actor.as_str(), "cli" | "tui")
+        {
+            bail!(
+                "{key} was last written by the person, not an agent: an agent does not replace their work under \
+                 any power. Ask them to change it, or add a note or a proposed item instead"
+            );
+        }
+        Ok(())
+    }
+
     fn owner_only(&self, what: &str) -> Result<()> {
         if self.owner_powers {
             Ok(())
@@ -813,6 +832,7 @@ impl Spec {
     // ---- changing ----
 
     pub fn set_project(&mut self, name: Option<String>, owner: Option<String>) -> Result<()> {
+        self.keep_persons_work(PROJECT, PROJECT)?;
         let mut project = self.project()?;
         if let Some(name) = name {
             project.name = one_line(&name);
@@ -854,6 +874,7 @@ impl Spec {
         position: Option<i64>,
     ) -> Result<Area> {
         let mut area = self.area(code)?;
+        self.keep_persons_work(AREA, &area.code)?;
         if let Some(title) = title {
             area.title = one_line(&title);
         }
@@ -974,6 +995,7 @@ impl Spec {
     pub fn update_requirement(&mut self, id: &str, edit: RequirementEdit, expect: Option<i64>) -> Result<Requirement> {
         let mut r = self.requirement(id)?;
         self.check_version(REQUIREMENT, &r.id, expect)?;
+        self.keep_persons_work(REQUIREMENT, &r.id)?;
         let agreed = matches!(r.status, Status::Accepted | Status::Built);
         let before = r.clone();
         if let Some(statement) = edit.statement {
@@ -1178,6 +1200,7 @@ impl Spec {
     ) -> Result<Decision> {
         let mut d = self.decision(id)?;
         self.check_version(DECISION, &d.id, expect)?;
+        self.keep_persons_work(DECISION, &d.id)?;
         if matches!(d.status, DecisionStatus::Accepted | DecisionStatus::Superseded) {
             if !force {
                 bail!(
@@ -1276,6 +1299,9 @@ impl Spec {
         model::check_milestone_id(&id)?;
         let existing = self.store.get_as::<Milestone>(MILESTONE, &id)?.map(|(m, _)| m);
         let creating = existing.is_none();
+        if !creating {
+            self.keep_persons_work(MILESTONE, &id)?;
+        }
         let mut m = match existing {
             Some(m) => m,
             None => {
@@ -1335,6 +1361,9 @@ impl Spec {
         self.check_version(DOCUMENT, &slug, expect)?;
         let existing = self.store.get_as::<Document>(DOCUMENT, &slug)?.map(|(d, _)| d);
         let creating = existing.is_none();
+        if !creating {
+            self.keep_persons_work(DOCUMENT, &slug)?;
+        }
         let mut d = existing.unwrap_or_else(|| Document {
             slug: slug.clone(),
             ..Document::default()
@@ -1370,12 +1399,14 @@ impl Spec {
         if BUILT_IN_DOCUMENTS.contains(&d.slug.as_str()) {
             bail!("`{}` is part of every spec and cannot be deleted", d.slug);
         }
+        self.keep_persons_work(DOCUMENT, &d.slug)?;
         self.record(DOCUMENT, &d.slug, None, format!("delete {}", render::path_of(&d.slug)))
     }
 
     /// Put an item back as it was before `revision`, as a new revision.
     pub fn revert(&mut self, revision: &str) -> Result<Revision> {
         let r = self.store.revision(revision)?;
+        self.keep_persons_work(&r.kind, &r.key)?;
         let current = self.store.get(&r.kind, &r.key)?.map_or(Value::Null, |(v, _)| v);
         if current != r.after {
             bail!(
@@ -1641,6 +1672,54 @@ pub mod tests {
             .unwrap();
         assert_eq!(r3.id, "SAFE-003");
         fs::remove_dir_all(project).ok();
+    }
+
+    /// An agent does not replace the person's work under any power
+    /// (convention 9): it may edit what agents wrote, and change status.
+    #[test]
+    fn an_agent_does_not_replace_the_persons_work() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        spec.actor = "cli".into();
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.add_requirement(NewRequirement {
+                area: "SAFE".into(),
+                statement: "The person's words.".into(),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        spec.actor = "mcp:test".into();
+        spec.write_power = true;
+        let edit = |statement: &str| RequirementEdit {
+            statement: Some(statement.into()),
+            ..Default::default()
+        };
+        let refused = spec.change("", |s| s.update_requirement("SAFE-001", edit("Mine now."), None));
+        assert!(format!("{:#}", refused.unwrap_err()).contains("last written by the person"));
+        assert!(
+            spec.change("", |s| s.update_area("SAFE", Some("x".into()), None, None))
+                .is_err()
+        );
+        let last = spec.history(None, Some("SAFE-001"), 1).unwrap()[0].id.clone();
+        assert!(spec.change("", |s| s.revert(&last)).is_err());
+        // Its own work it may change; a status change is not a replacement.
+        spec.change("", |s| {
+            s.add_requirement(NewRequirement {
+                area: "SAFE".into(),
+                statement: "An agent's idea.".into(),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        spec.change("", |s| s.update_requirement("SAFE-002", edit("A better idea."), None))
+            .unwrap();
+        spec.change("", |s| {
+            s.set_status("SAFE-001", Status::Dropped, None, Some("dup".into()))
+        })
+        .unwrap();
+        std::fs::remove_dir_all(project).ok();
     }
 
     #[test]

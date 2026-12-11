@@ -3,9 +3,13 @@
 //! only when this file, outside any project, also allows `content` for that
 //! spec; otherwise the server refuses to start and names both halves.
 //!
-//! The file is `allow.ini` in the OS's per-user config folder. It is never
-//! read from `SPECPNT_HOME`: trust is not taken from an environment
-//! variable a project could set (convention 8.9).
+//! The file is `allow.ini` in the per-user config folder the operating
+//! system reports: on Windows the roaming application data folder from the
+//! registry, on Linux and macOS the account's home from the user database. No environment variable moves it, `SPECPNT_HOME`,
+//! `APPDATA`, `XDG_CONFIG_HOME` and `HOME` included, because a project's
+//! MCP registration can set those for the server it starts (convention 8.9).
+//! Each is asked with the system's own tool, so no dependency or `unsafe`
+//! code is added for it.
 //!
 //! ```ini
 //! [C:/Users/me/Projects/thing/spec]
@@ -19,9 +23,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-/// Powers that need the per-user half. `push` is an outward action granted
-/// at launch alone.
-pub const POWERS: &[&str] = &["content", "write", "accept"];
+/// Powers that need the per-user half: every power (family choice C5).
+pub const POWERS: &[&str] = &["content", "write", "accept", "push"];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
@@ -30,18 +33,102 @@ pub struct Entry {
     pub allow: Vec<String>,
 }
 
-/// The OS's per-user config folder for specpnt, ignoring `SPECPNT_HOME`.
+/// The OS's per-user config folder for specpnt, ignoring every
+/// environment variable.
 pub fn dir() -> Option<PathBuf> {
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-    };
-    base.map(|b| b.join("specpnt"))
+    // Tests run the binary against a folder of their own. Only a debug
+    // build reads this; `cargo install` builds release, which never does.
+    #[cfg(debug_assertions)]
+    if let Some(home) = std::env::var_os("SPECPNT_TEST_OS_HOME") {
+        return Some(PathBuf::from(home).join("specpnt"));
+    }
+    os::config_base().map(|base| base.join("specpnt"))
+}
+
+/// Asking the operating system, without `unsafe` code (the crate forbids
+/// it) and without a dependency: each system's own tool, run by its
+/// absolute path so that `PATH` cannot substitute another, or the account
+/// database read directly.
+#[cfg(windows)]
+mod os {
+    use std::{path::PathBuf, process::Command};
+
+    /// The roaming application data folder, as Explorer records it for this
+    /// account. A project cannot set the registry the way it can set the
+    /// environment of the server it starts.
+    pub fn config_base() -> Option<PathBuf> {
+        let output = Command::new(r"C:\Windows\System32\reg.exe")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+                "/v",
+                "AppData",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
+            let (_, value) = line.trim().split_once("REG_SZ")?;
+            let value = value.trim();
+            (!value.is_empty() && !value.contains('%')).then(|| PathBuf::from(value))
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod os {
+    use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
+
+    /// The home in `/etc/passwd` of the user this process runs as; `/proc/self`
+    /// belongs to that user.
+    pub fn config_base() -> Option<PathBuf> {
+        let uid = fs::metadata("/proc/self").ok()?.uid().to_string();
+        let passwd = fs::read_to_string("/etc/passwd").ok()?;
+        passwd.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            (fields.len() >= 7 && fields[2] == uid && fields[5].starts_with('/'))
+                .then(|| PathBuf::from(fields[5]).join(".config"))
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod os {
+    use std::{path::PathBuf, process::Command};
+
+    fn run(program: &str, args: &[&str]) -> Option<String> {
+        let output = Command::new(program).args(args).output().ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// The account's home in Directory Services, found by this process's
+    /// user ID.
+    pub fn config_base() -> Option<PathBuf> {
+        let uid = run("/usr/bin/id", &["-u"])?.trim().to_string();
+        let found = run("/usr/bin/dscl", &[".", "-search", "/Users", "UniqueID", &uid])?;
+        let name = found.split_whitespace().next()?.to_string();
+        let home = run(
+            "/usr/bin/dscl",
+            &[".", "-read", &format!("/Users/{name}"), "NFSHomeDirectory"],
+        )?;
+        let home = home.split_once(':')?.1.trim();
+        home.starts_with('/')
+            .then(|| PathBuf::from(home).join("Library/Application Support"))
+    }
+}
+
+/// Elsewhere there is no OS-reported folder this build knows how to ask
+/// for, so no power that needs the per-user half can be allowed.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+mod os {
+    pub fn config_base() -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 pub fn path() -> Result<PathBuf> {
@@ -138,7 +225,7 @@ pub fn missing(spec: &Path, granted: &[&str]) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Set (merge) or replace the powers allowed for a spec.
+/// Set the powers allowed for a spec: the list given is the whole allowance.
 pub fn set(spec: &Path, allow: &[String]) -> Result<Entry> {
     for power in allow {
         if !POWERS.contains(&power.as_str()) {
@@ -157,6 +244,7 @@ pub fn set(spec: &Path, allow: &[String]) -> Result<Entry> {
             entries.last_mut().expect("just pushed")
         }
     };
+    entry.allow.clear();
     for power in allow {
         if !entry.allow.contains(power) {
             entry.allow.push(power.clone());
@@ -178,6 +266,13 @@ pub fn remove(spec: &Path) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    /// On the three systems CI runs, the OS reports a folder.
+    #[test]
+    fn the_os_reports_a_config_folder() {
+        let base = super::os::config_base().expect("the OS reports a per-user config folder");
+        assert!(base.is_absolute(), "{}", base.display());
+    }
+
     use super::*;
 
     #[test]

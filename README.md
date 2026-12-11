@@ -110,15 +110,19 @@ Colours follow the siblings: Catppuccin Mocha by default, any built-in theme or 
 ```sh
 specpnt mcp                   # ids, statuses and counts; propose requirements, decisions and notes
 specpnt mcp --allow-content   # + the spec's text
-specpnt mcp --allow-write     # + change or remove what exists, revert, apply
+specpnt mcp --allow-write     # + change or remove what agents wrote, build, drop, revert, apply, sync
 specpnt mcp --allow-accept    # + accept, and mark the owner's own words
-specpnt mcp --allow-push      # + push the spec repository
-specpnt config set spec --allow content,write   # the per-user half: you type the project's name
+specpnt mcp --allow-push      # + push the spec repository (it must have a remote)
+specpnt config set spec --allow content,write   # the per-user half: you type the project's name; `none` allows nothing
 specpnt install mcp-claude-code                 # prints both halves
 specpnt install claude-md     # a CLAUDE.md section telling agents to use specpnt
 ```
 
 The server finds the spec from the folder it is started in. Its instructions tell the agent which powers it has, to start with `status` or `overview`, and to give every change a `message`.
+
+Every power needs both halves: the flag at launch and the allowance in `allow.ini`, in the per-user config folder the operating system reports. No environment variable moves that file, so a project's MCP registration cannot point the server at an allowance of its own. Under no power does an agent edit, remove or revert what you wrote or last changed (at the terminal or in the viewer); it can still add notes, propose new items and change a status. Without `--allow-content` it gets ids, statuses, counts, dates, file paths and check findings, and cannot search the text.
+
+The CLI's `--body-file`, `--after-file`, `--no-said`, `--no-position` and `apply FILE` are spellings of the same parameters an agent passes as values (`body`, `after`, `said: false`, `position: null`, `operations`).
 
 The CLI is you and is not gated. An agent that has a shell can run `specpnt` and read or change anything: these powers limit only the MCP server. Give an agent the server, not a shell, when the limits matter.
 

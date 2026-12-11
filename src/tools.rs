@@ -394,7 +394,7 @@ pub fn power(name: &str) -> Option<&'static str> {
         "accept" => Some("accept"),
         "edit_requirement" | "build" | "propose" | "drop" | "add_area" | "edit_area" | "edit_decision"
         | "set_milestone" | "set_document" | "remove_document" | "set_project" | "revert" | "apply" | "render"
-        | "set_settings" | "answer" => Some("write"),
+        | "set_settings" | "answer" | "sync" => Some("write"),
         _ => None,
     }
 }
@@ -409,56 +409,112 @@ fn has(spec: &Spec, power: &str) -> bool {
     }
 }
 
-/// Fields that hold text the owner wrote, or what is derived from it. An
-/// agent without content sees ids, kinds, statuses and counts only
-/// (convention 8.2, MCP-003).
-const TEXT: &[&str] = &[
-    "title",
-    "statement",
-    "detail",
-    "words",
-    "placement",
-    "after",
-    "body",
-    "why",
-    "note",
-    "reason",
-    "about",
-    "goal",
-    "evidence",
-    "message",
-    "text",
-    "notes",
-    "name",
-    "owner",
-    "when",
-    "conventions",
-    "query",
-    "changes",
+/// What an agent without the content power may receive (convention 8.2,
+/// MCP-003): what specpnt generated (ids, kinds, statuses, positions,
+/// dates, counts, versions, revisions, check findings) and file paths. Any
+/// other field is left out, so a field added later stays hidden until it is
+/// named here: an allowlist, not a list of what to hide.
+const NOT_CONTENT: &[&str] = &[
+    "id",
+    "key",
+    "kind",
+    "status",
+    "priority",
+    "milestone",
+    "area",
+    "code",
+    "position",
+    "said",
+    "paraphrased",
+    "created",
+    "dropped",
+    "date",
+    "version",
+    "revision",
+    "actor",
+    "op",
+    "time",
+    "slug",
+    "file",
+    "lines",
+    "supersedes",
+    "superseded_by",
+    "answered_by",
+    "links",
+    "to",
+    "counts",
+    "proposed",
+    "accepted",
+    "built",
+    "open",
+    "superseded",
+    "answered",
+    "areas",
+    "milestones",
+    "decisions",
+    "documents",
+    "requirements",
+    "revisions",
+    "history",
+    "items",
+    "next_cursor",
+    "result",
+    "results",
+    "changed",
+    "commit",
+    "files",
+    "written",
+    "removed",
+    "kept_edited",
+    "kept_unowned",
+    "pushed",
+    "errors",
+    "findings",
+    "level",
+    "git",
+    "branch",
+    "ahead",
+    "behind",
+    "uncommitted",
+    "remote",
+    "auto_commit",
+    "files_not_owned",
+    "files_not_matching",
+    "current_milestone",
+    "open_decisions",
+    "read_order",
+    "project",
 ];
 
 fn redact(value: Value) -> Value {
     match value {
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .filter(|(k, _)| !TEXT.contains(&k.as_str()))
-                .map(|(k, v)| (k, redact(v)))
-                .collect(),
-        ),
+        Value::Object(map) => {
+            // A check finding's message is specpnt's own words about the spec.
+            let finding = map.contains_key("level");
+            Value::Object(
+                map.into_iter()
+                    .filter(|(k, _)| NOT_CONTENT.contains(&k.as_str()) || (finding && k == "message"))
+                    .map(|(k, v)| (k, redact(v)))
+                    .collect(),
+            )
+        }
         Value::Array(items) => Value::Array(items.into_iter().map(redact).collect()),
         other => other,
     }
 }
 
-/// MCP tool annotations (convention 7.4). Every change is a revision that
-/// `revert` undoes, so nothing here is destructive.
+/// MCP tool annotations (convention 7.4). Every change to the spec is a
+/// revision that `revert` undoes; removing a document and writing the
+/// files (which `--force` lets replace hand edits) are marked destructive
+/// all the same, since what they take away is not on screen.
 pub fn annotations(tool: &Tool) -> Value {
     let idempotent = !tool.write
         || !matches!(
             tool.name,
             "add_requirement" | "add_area" | "add_decision" | "add_note" | "revert" | "apply"
         );
-    json!({"readOnlyHint": !tool.write, "destructiveHint": false, "idempotentHint": idempotent,
+    let destructive = matches!(tool.name, "remove_document" | "render");
+    json!({"readOnlyHint": !tool.write, "destructiveHint": destructive, "idempotentHint": idempotent,
            "openWorldHint": tool.name == "sync"})
 }
 
@@ -510,16 +566,26 @@ fn int(args: &Value, key: &str) -> Option<i64> {
     args.get(key).and_then(Value::as_i64)
 }
 
-fn list(args: &Value, key: &str) -> Vec<String> {
-    match args.get(key) {
-        Some(Value::Array(items)) => items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+/// A list of strings, or one string of them separated by commas or
+/// spaces. An item that is not a string is refused, not dropped
+/// (convention 7.5).
+fn list(args: &Value, key: &str) -> Result<Vec<String>> {
+    Ok(match args.get(key) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| anyhow!("`{key}` holds {v}, which is not a string"))
+            })
+            .collect::<Result<_>>()?,
         Some(Value::String(one)) => one
             .split([',', ' '])
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect(),
         _ => Vec::new(),
-    }
+    })
 }
 
 /// A decision's links, when given: `["amends:D-003", ...]`.
@@ -528,7 +594,7 @@ fn links_of(args: &Value) -> Result<Option<Vec<Link>>> {
         return Ok(None);
     }
     Ok(Some(
-        list(args, "links")
+        list(args, "links")?
             .iter()
             .map(|l| Link::parse(l))
             .collect::<Result<_>>()?,
@@ -620,7 +686,21 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
     check_arguments(tool, args)?;
     let a = args;
     Ok(match name {
-        "overview" => spec.overview()?,
+        "overview" => {
+            let mut overview = spec.overview()?;
+            // Where the spec is on this machine and where it pushes to are
+            // machine setup, not for an agent (convention 5.2).
+            if spec.actor.starts_with("mcp")
+                && let Some(map) = overview.as_object_mut()
+            {
+                map.remove("spec");
+                if let Some(git) = map.get_mut("git").and_then(Value::as_object_mut) {
+                    let has_remote = git.get("remote").is_some_and(|r| !r.is_null());
+                    git.insert("remote".into(), json!(has_remote));
+                }
+            }
+            overview
+        }
         "list_requirements" => {
             let filter = Filter {
                 area: text(a, "area"),
@@ -675,7 +755,7 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             with_version(spec, REQUIREMENT, &r.id.clone(), r)?
         }
         "accept" | "build" | "propose" | "drop" => {
-            let ids = list(a, "ids");
+            let ids = list(a, "ids")?;
             if ids.is_empty() {
                 bail!("say which: ids");
             }
@@ -750,7 +830,7 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                 body: text(a, "body").unwrap_or_default(),
                 status: text(a, "status").map(|s| DecisionStatus::parse(&s)).transpose()?,
                 date: text(a, "date"),
-                supersedes: list(a, "supersedes"),
+                supersedes: list(a, "supersedes")?,
                 links: links_of(a)?.unwrap_or_default(),
             })?;
             with_version(spec, DECISION, &d.id.clone(), d)?
@@ -962,10 +1042,12 @@ fn spec_status(spec: &Spec) -> Result<Value> {
 /// are answers, not absences.
 pub fn compact(value: Value) -> Value {
     match value {
+        // A page's `items` and `next_cursor` are always there, the cursor
+        // null on the last page (family choices C1 and C3).
         Value::Object(map) => Value::Object(
             map.into_iter()
                 .map(|(k, v)| (k, compact(v)))
-                .filter(|(_, v)| !is_empty(v))
+                .filter(|(k, v)| k == "items" || k == "next_cursor" || !is_empty(v))
                 .collect(),
         ),
         Value::Array(items) => Value::Array(items.into_iter().map(compact).collect()),
@@ -983,24 +1065,33 @@ fn is_empty(v: &Value) -> bool {
     }
 }
 
-/// One page of a list, in an object (convention 7.9). The cursor is the
-/// offset, but callers treat it as opaque.
-fn page(items: Value, args: &Value) -> Result<Value> {
+/// One page of a list, in an object (convention 7.9). The cursor is opaque
+/// to the caller: the query it belongs to (a hash of the operation and its
+/// arguments, the page size aside) and where the next page starts. A
+/// cursor from another query, or one that is malformed, is refused rather
+/// than answered with an empty page (family choice C11).
+fn page(name: &str, items: Value, args: &Value) -> Result<Value> {
     let items = match items {
         Value::Array(items) => items,
         other => return Ok(other),
     };
+    let mut query = args.as_object().cloned().unwrap_or_default();
+    for key in ["cursor", "limit", "message"] {
+        query.remove(key);
+    }
+    let query = render::hash(&format!("{name} {}", Value::Object(query)));
     let limit = int(args, "limit").unwrap_or(PAGE) as usize;
     let start = match text(args, "cursor") {
         None => 0,
         Some(c) => c
-            .strip_prefix('o')
-            .and_then(|n| n.parse::<usize>().ok())
+            .split_once('.')
+            .filter(|(q, _)| *q == query)
+            .and_then(|(_, n)| n.parse::<usize>().ok())
             .filter(|n| *n <= items.len())
-            .ok_or_else(|| anyhow!("`cursor` is not one this list gave out; start again without it"))?,
+            .ok_or_else(|| anyhow!("`cursor` is not one this query gave out; start again without it"))?,
     };
     let end = (start + limit).min(items.len());
-    let next = (end < items.len()).then(|| format!("o{end}"));
+    let next = (end < items.len()).then(|| format!("{query}.{end}"));
     Ok(json!({"items": items[start..end], "next_cursor": next}))
 }
 
@@ -1025,12 +1116,19 @@ pub fn run(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
              this spec with `specpnt config set`"
         );
     }
+    // Matching on text would tell what the text says (convention 8.2).
+    if args.get("query").is_some() && !spec.content_power {
+        bail!(
+            "`{name}` with `query` needs --allow-content, which the person grants when starting `specpnt mcp` and \
+             allows for this spec with `specpnt config set`"
+        );
+    }
     let message = text(args, "message").unwrap_or_default();
     let value = if !tool.write {
         spec.refresh()?;
         let value = call(spec, name, args)?;
         if PAGED.contains(&name) {
-            page(value, args)?
+            page(name, value, args)?
         } else {
             value
         }
@@ -1052,14 +1150,17 @@ pub fn run(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             "render" | "sync" => {
                 let take_over = flag(args, "take_over").unwrap_or(false);
                 let force = flag(args, "force").unwrap_or(false);
-                if (take_over || force) && spec.actor == "mcp" {
+                if (take_over || force) && spec.actor.starts_with("mcp") {
                     bail!(
                         "replacing files the person wrote or edited is theirs to do: `specpnt render --take-over` or `--force` in a terminal"
                     );
                 }
                 let push = flag(args, "push").unwrap_or(false);
                 if push && !spec.push_power {
-                    bail!("pushing needs --allow-push, which the person grants when starting `specpnt mcp`");
+                    bail!(
+                        "`{name}` with `push` needs --allow-push, which the person grants when starting `specpnt mcp` \
+                         and allows for this spec with `specpnt config set`"
+                    );
                 }
                 spec.refresh()?;
                 let files = spec.render(take_over, force)?;
@@ -1210,7 +1311,16 @@ mod tests {
         let cursor = first["next_cursor"].as_str().unwrap().to_string();
         let rest = run(&mut spec, "list_requirements", &json!({"limit": 3, "cursor": cursor})).unwrap();
         assert_eq!(rest["items"].as_array().unwrap().len(), 1);
-        assert!(rest.get("next_cursor").is_none());
+        assert!(
+            rest["next_cursor"].is_null() && rest.get("next_cursor").is_some(),
+            "{rest}"
+        );
+        // A cursor from another query, or a made-up one, is refused.
+        let other = json!({"limit": 3, "cursor": cursor, "status": "built"});
+        assert!(run(&mut spec, "list_requirements", &other).is_err());
+        assert!(run(&mut spec, "list_requirements", &json!({"cursor": "o3"})).is_err());
+        // An item that is not a string is refused, not dropped.
+        assert!(run(&mut spec, "propose", &json!({"ids": ["SAFE-001", 7]})).is_err());
         // Out of range is refused, not clamped.
         let error = run(&mut spec, "log", &json!({"limit": 0})).unwrap_err();
         assert!(format!("{error:#}").contains("from 1 to 1000"), "{error:#}");

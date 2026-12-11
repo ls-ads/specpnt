@@ -210,9 +210,12 @@ fn a_power_needs_both_the_launch_flag_and_the_per_user_allowance() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_specpnt"))
             .current_dir(&project)
             .env_remove("SPECPNT_SPEC")
-            .env("APPDATA", &config)
-            .env("XDG_CONFIG_HOME", &config)
+            // Where the allowance would be if the environment could move
+            // it: a project's .mcp.json can set these, so they are ignored.
+            .env("APPDATA", &home)
+            .env("XDG_CONFIG_HOME", &home)
             .env("HOME", &home)
+            .env("SPECPNT_TEST_OS_HOME", &config)
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -242,12 +245,22 @@ fn a_power_needs_both_the_launch_flag_and_the_per_user_allowance() {
         "{error}"
     );
 
+    // An allow.ini where the environment points is not honoured (8.9).
+    for planted in [
+        home.join("specpnt"),
+        home.join(".config/specpnt"),
+        home.join("Library/Application Support/specpnt"),
+    ] {
+        fs::create_dir_all(&planted).unwrap();
+        let spec = fs::canonicalize(project.join("spec")).unwrap();
+        let spec = spec.to_string_lossy().replace('\\', "/");
+        let spec = spec.strip_prefix("//?/").unwrap_or(&spec).to_string();
+        fs::write(planted.join("allow.ini"), format!("[{spec}]\nallow = content\n")).unwrap();
+    }
+    assert!(!start(&["mcp", "--allow-content"]).status.success());
+
     // The person allows it (`config set` asks on a terminal; a test writes the file).
-    let dir = if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/specpnt")
-    } else {
-        config.join("specpnt")
-    };
+    let dir = config.join("specpnt");
     fs::create_dir_all(&dir).unwrap();
     let spec = fs::canonicalize(project.join("spec")).unwrap();
     let spec = spec.to_string_lossy().replace('\\', "/");

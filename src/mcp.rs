@@ -8,8 +8,9 @@
 //! What an agent may do is fixed when the server starts: it reads and
 //! proposes always; it accepts requirements and decisions, or marks what
 //! the owner said, only with `--allow-accept`; it pushes the spec only with
-//! `--allow-push`. Every change is recorded with actor `mcp`, so the viewer
-//! shows it as it lands. Nothing but replies is written to standard output.
+//! `--allow-push`. Every change is recorded with actor `mcp:CLIENT`, the
+//! client's name as it introduced itself (convention 1.3), or `mcp` before it
+//! has; the viewer shows each change as it lands. Nothing but replies is written to standard output.
 
 use std::io::{self, BufRead, Write};
 
@@ -22,6 +23,7 @@ const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "20
 const MODERN_VERSIONS: &[&str] = &["2026-07-28"];
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const SERVER_KEY: &str = "io.modelcontextprotocol/serverInfo";
+const CLIENT_KEY: &str = "io.modelcontextprotocol/clientInfo";
 const LIST_TTL_MS: u64 = 3_600_000;
 
 const PARSE_ERROR: i64 = -32700;
@@ -90,6 +92,28 @@ impl Server {
         Server { spec, powers }
     }
 
+    /// Record who is asking: `initialize` names the client, and so may a
+    /// request's `_meta` in the 2026 protocol. Only letters, digits and
+    /// `-_.` are kept, so the name cannot pass for another actor.
+    fn note_client(&mut self, params: &Value) {
+        let name = params
+            .get("clientInfo")
+            .or_else(|| params.get("_meta").and_then(|m| m.get(CLIENT_KEY)))
+            .and_then(|c| c.get("name"))
+            .and_then(Value::as_str);
+        if let Some(name) = name {
+            let name: String = name
+                .chars()
+                .map(|c| if c.is_whitespace() { '-' } else { c })
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .take(40)
+                .collect();
+            if !name.is_empty() {
+                self.spec.actor = format!("mcp:{name}");
+            }
+        }
+    }
+
     /// Every operation, always: the manifest does not change with the
     /// powers granted (convention 7.8).
     pub fn tools(&self) -> Vec<Value> {
@@ -133,6 +157,7 @@ impl Server {
         };
         let id = id?;
         let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+        self.note_client(&params);
         let modern = params
             .get("_meta")
             .and_then(|m| m.get(VERSION_KEY))
@@ -291,6 +316,10 @@ mod tests {
         let mut spec = new_spec(&project);
         spec.change("", |s| s.add_area("SAFE", "safety", "", None)).unwrap();
         let mut server = Server::new(spec, Powers::default());
+        // The client's name goes into the actor (convention 1.3).
+        server.answer(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "Claude Code"}}}));
+        assert_eq!(server.spec.actor, "mcp:Claude-Code");
         // Without powers: no changes to what exists, and no text back.
         let (text, failed) = call(&mut server, "add_area", json!({"code": "NAV", "title": "keys"}));
         assert!(failed && text.contains("--allow-write"), "{text}");
@@ -308,7 +337,9 @@ mod tests {
         let (text, failed) = call(&mut server, "accept", json!({"ids": ["SAFE-001"]}));
         assert!(failed && text.contains("--allow-accept"), "{text}");
         let (text, failed) = call(&mut server, "sync", json!({"push": true}));
-        assert!(failed && text.contains("--allow-push"), "{text}");
+        assert!(failed && text.contains("--allow-write"), "{text}");
+        let (text, failed) = call(&mut server, "list_requirements", json!({"query": "Keep"}));
+        assert!(failed && text.contains("--allow-content"), "{text}");
         // A person's files are theirs to replace, whatever was granted.
         let mut writer = Server::new(
             server.spec,
@@ -336,7 +367,7 @@ mod tests {
         assert_eq!(sync["annotations"]["openWorldHint"], true);
         assert!(tools.iter().all(|t| t["annotations"]["readOnlyHint"].is_boolean()));
         let history = server.spec.history(None, Some("SAFE-001"), 5).unwrap();
-        assert_eq!(history[0].actor, "mcp");
+        assert!(history[0].actor.starts_with("mcp"), "{}", history[0].actor);
         assert!(history[0].message.contains("from the chat"));
 
         let mut owner = Server::new(

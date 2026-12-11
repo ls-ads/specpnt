@@ -1349,12 +1349,12 @@ fn draw_list(frame: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
         ),
         _ => (
             vec!["Time", "By", "Change"],
-            vec![Constraint::Length(16), Constraint::Length(4), Constraint::Min(10)],
+            vec![Constraint::Length(16), Constraint::Length(14), Constraint::Min(10)],
             app.revisions()
                 .iter()
                 .map(|r| {
                     let color = match r.actor.as_str() {
-                        "mcp" => theme.mauve,
+                        a if a.starts_with("mcp") => theme.mauve,
                         "tui" => theme.teal,
                         _ => theme.blue,
                     };
@@ -1423,7 +1423,7 @@ fn history_lines<'a>(theme: &Theme, app: &App, kind: &str, key: &str) -> Vec<Lin
     for r in app.history.iter().filter(|r| r.kind == kind && r.key == key).take(12) {
         lines.push(Line::from(vec![
             Span::styled(format!("{} ", time::stamp(r.at)), Style::new().fg(theme.overlay)),
-            Span::styled(format!("{:<4}", r.actor), Style::new().fg(theme.subtext)),
+            Span::styled(format!("{:<12} ", r.actor), Style::new().fg(theme.subtext)),
             Span::styled(r.message.clone(), Style::new().fg(theme.text)),
         ]));
     }

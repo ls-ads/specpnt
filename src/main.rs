@@ -221,7 +221,7 @@ enum ConfigCommand {
     /// Allow agent powers on a spec: content, write, accept. Asks you to type the project's name.
     Set {
         spec: Option<PathBuf>,
-        #[arg(long, value_delimiter = ',', required = true, value_parser = ["content", "write", "accept"])]
+        #[arg(long, value_delimiter = ',', required = true, value_parser = ["content", "write", "accept", "push", "none"])]
         allow: Vec<String>,
     },
     /// Stop allowing agent powers on a spec.
@@ -641,24 +641,7 @@ fn run(args: Args) -> Result<ExitCode> {
                     create_remote: create_remote.clone(),
                 },
             )?;
-            if json_out {
-                print_json(&report);
-            } else {
-                println!("spec: {}", report["spec"].as_str().unwrap_or_default());
-                for key in ["git", "remote", "remote_note", "ignored", "commit"] {
-                    if let Some(value) = report.get(key).and_then(Value::as_str) {
-                        println!("{key}: {value}");
-                    }
-                }
-                if let Some(files) = report.get("unmanaged_files").and_then(Value::as_array) {
-                    println!(
-                        "{} files here were not written by specpnt and are left as they are. Bring their content \
-                         in with specpnt (see `specpnt tools` and `specpnt apply`), then `specpnt render \
-                         --take-over` to replace the ones specpnt also writes.",
-                        files.len()
-                    );
-                }
-            }
+            print_init(&report, json_out);
             Ok(ExitCode::SUCCESS)
         }
         Command::Install {
@@ -688,7 +671,7 @@ fn run(args: Args) -> Result<ExitCode> {
                         create_remote: create_remote.clone(),
                     },
                 )?;
-                print_json(&report);
+                print_init(&report, args.json);
             } else {
                 print!("{}", install::snippet(target)?);
             }
@@ -1145,6 +1128,7 @@ fn run(args: Args) -> Result<ExitCode> {
                 ("content", *allow_content),
                 ("write", *allow_write),
                 ("accept", *allow_accept),
+                ("push", *allow_push),
             ]
             .iter()
             .filter(|(_, on)| *on)
@@ -1161,6 +1145,10 @@ fn run(args: Args) -> Result<ExitCode> {
                     spec.home.dir.display(),
                     missing.join(",")
                 );
+            }
+            // A grant that cannot apply is refused, not dropped (8.5).
+            if *allow_push && git::remote_url(&spec.home.dir).is_none() {
+                bail!("--allow-push granted, but this spec has no remote to push to: add one, or start without it");
             }
             let mut server = mcp::Server::new(
                 spec,
@@ -1263,22 +1251,29 @@ fn config(args: &Args, command: &ConfigCommand, json_out: bool) -> Result<ExitCo
         ConfigCommand::Set { spec, allow: powers } => {
             let home = spec_dir(args, spec)?;
             let name = Spec::open(home.clone(), "cli")?.project()?.name;
-            eprintln!(
-                "Agents started with --allow-{} on {} will be able to {}.",
-                powers.join(" --allow-"),
-                home.dir.display(),
-                powers
-                    .iter()
-                    .map(|p| match p.as_str() {
-                        "content" => "read the spec's text",
-                        "write" => "change and remove what exists",
-                        _ => "accept requirements and decisions",
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+            // The list is the whole allowance; `none` allows nothing (C4).
+            let powers: Vec<String> = powers.iter().filter(|p| *p != "none").cloned().collect();
+            if powers.is_empty() {
+                eprintln!("Agents on {} will be allowed no powers.", home.dir.display());
+            } else {
+                eprintln!(
+                    "Agents started with --allow-{} on {} will be able to {}.",
+                    powers.join(" --allow-"),
+                    home.dir.display(),
+                    powers
+                        .iter()
+                        .map(|p| match p.as_str() {
+                            "content" => "read the spec's text",
+                            "write" => "change and remove what exists",
+                            "push" => "push the spec's repository",
+                            _ => "accept requirements and decisions",
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             typed_name(&name, "allow it", "specpnt config set")?;
-            show(entry(&allow::set(&home.dir, powers)?));
+            show(entry(&allow::set(&home.dir, &powers)?));
         }
         ConfigCommand::Remove { spec, yes } => {
             let home = spec_dir(args, spec)?;
@@ -1325,12 +1320,43 @@ fn config(args: &Args, command: &ConfigCommand, json_out: bool) -> Result<ExitCo
 }
 
 fn view(args: &Args) -> Result<ExitCode> {
+    // Bare `specpnt` where there is no spec is a usage error (convention 3.3).
+    let cwd = std::env::current_dir()?;
+    let home = match Home::find(args.spec.as_deref(), &cwd) {
+        Ok(home) => home,
+        Err(error) => {
+            eprintln!("specpnt: {error:#} (see --help)");
+            return Ok(ExitCode::from(2));
+        }
+    };
     if !io::stdout().is_terminal() {
         bail!("the viewer needs a terminal; see `specpnt --help` for the commands");
     }
-    let mut spec = open(args, "tui")?;
+    let mut spec = Spec::open(home, "tui")?;
     tui::run(&mut spec)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// What `init` and `install git` did: JSON with --json, else lines.
+fn print_init(report: &Value, json_out: bool) {
+    if json_out {
+        print_json(report);
+        return;
+    }
+    println!("spec: {}", report["spec"].as_str().unwrap_or_default());
+    for key in ["git", "remote", "remote_note", "ignored", "commit"] {
+        if let Some(value) = report.get(key).and_then(Value::as_str) {
+            println!("{key}: {value}");
+        }
+    }
+    if let Some(files) = report.get("unmanaged_files").and_then(Value::as_array) {
+        println!(
+            "{} files here were not written by specpnt and are left as they are. Bring their content in with \
+             specpnt (see `specpnt tools` and `specpnt apply`), then `specpnt render --take-over` to replace the \
+             ones specpnt also writes.",
+            files.len()
+        );
+    }
 }
 
 /// Compact JSON, alone on stdout (convention 6.1 and 7.6).
