@@ -1,7 +1,7 @@
 //! The viewer: the spec for a person to read and, when needed, change by
 //! hand. (VIEW-001)
 //!
-//! It follows the database live: a change an agent makes over MCP, or a
+//! It follows the database live, without re-reading unasked: a change an agent makes over MCP, or a
 //! `git pull` that brings in revisions, shows within a couple of seconds.
 //! Every change made here goes through `spec` with actor `tui`, exactly as
 //! the CLI's do, so it is validated, versioned, written out and committed
@@ -11,7 +11,7 @@ pub mod editor;
 pub mod form;
 pub mod theme;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use ratatui::{
@@ -345,11 +345,18 @@ pub fn run(spec: &mut Spec) -> Result<()> {
         app.warn(problem);
     }
     let mut terminal = ratatui::init();
-    let mut refreshed = Instant::now();
+    // Two cheap counters say when to read again (convention 11.5): the
+    // database's last sequence number, which moves when anything writes it,
+    // and the journal file's size and time, which move when a `git pull`
+    // brings in revisions. The journal is read only when they change.
+    let journal = spec.home.journal_path();
+    let stamp = |path: &std::path::Path| std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    let mut journal_seen = stamp(&journal);
     let result = (|| -> Result<()> {
         loop {
-            if refreshed.elapsed() > Duration::from_secs(2) {
-                refreshed = Instant::now();
+            let now = stamp(&journal);
+            if now != journal_seen {
+                journal_seen = now;
                 match spec.refresh() {
                     Ok(0) => {}
                     Ok(n) => app.tell(format!("took in {n} revisions from the journal")),
