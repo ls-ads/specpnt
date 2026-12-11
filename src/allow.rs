@@ -34,15 +34,25 @@ pub struct Entry {
 }
 
 /// The OS's per-user config folder for specpnt, ignoring every
-/// environment variable.
-pub fn dir() -> Option<PathBuf> {
+/// environment variable. It fails closed: when the operating system gives
+/// no usable answer, no allowance is honoured, and the error says why.
+/// Nothing falls back to `APPDATA`, `HOME` or `XDG_CONFIG_HOME`.
+pub fn dir() -> Result<PathBuf> {
     // Tests run the binary against a folder of their own. Only a debug
     // build reads this; `cargo install` builds release, which never does.
     #[cfg(debug_assertions)]
     if let Some(home) = std::env::var_os("SPECPNT_TEST_OS_HOME") {
-        return Some(PathBuf::from(home).join("specpnt"));
+        return Ok(PathBuf::from(home).join("specpnt"));
     }
-    os::config_base().map(|base| base.join("specpnt"))
+    match os::config_base() {
+        Ok(base) if base.is_absolute() => Ok(base.join("specpnt")),
+        Ok(base) => bail!(
+            "the per-user config folder the operating system reported, `{}`, is not absolute, so no agent \
+             allowance is honoured",
+            base.display()
+        ),
+        Err(why) => bail!("cannot find the per-user config folder ({why}), so no agent allowance is honoured"),
+    }
 }
 
 /// Asking the operating system, without `unsafe` code (the crate forbids
@@ -55,8 +65,10 @@ mod os {
 
     /// The roaming application data folder, as Explorer records it for this
     /// account. A project cannot set the registry the way it can set the
-    /// environment of the server it starts.
-    pub fn config_base() -> Option<PathBuf> {
+    /// environment of the server it starts. "Shell Folders" holds it
+    /// already expanded; "User Shell Folders" would need `%USERPROFILE%`
+    /// expanded from the environment, so a value with `%` is refused.
+    pub fn config_base() -> Result<PathBuf, String> {
         let output = Command::new(r"C:\Windows\System32\reg.exe")
             .args([
                 "query",
@@ -65,32 +77,53 @@ mod os {
                 "AppData",
             ])
             .output()
-            .ok()?;
+            .map_err(|e| format!("cannot run reg.exe: {e}"))?;
         if !output.status.success() {
-            return None;
+            return Err("reg.exe found no AppData shell folder".into());
         }
-        String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
-            let (_, value) = line.trim().split_once("REG_SZ")?;
-            let value = value.trim();
-            (!value.is_empty() && !value.contains('%')).then(|| PathBuf::from(value))
-        })
+        let value = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.trim().split_once("REG_SZ").map(|(_, v)| v.trim().to_string()))
+            .ok_or("reg.exe gave no AppData value")?;
+        if value.is_empty() || value.contains('%') {
+            return Err(format!("the AppData shell folder is `{value}`, not an expanded path"));
+        }
+        Ok(PathBuf::from(value))
     }
 }
 
 #[cfg(target_os = "linux")]
 mod os {
-    use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
+    use std::{fs, os::unix::fs::MetadataExt, path::PathBuf, process::Command};
 
-    /// The home in `/etc/passwd` of the user this process runs as; `/proc/self`
-    /// belongs to that user.
-    pub fn config_base() -> Option<PathBuf> {
-        let uid = fs::metadata("/proc/self").ok()?.uid().to_string();
-        let passwd = fs::read_to_string("/etc/passwd").ok()?;
-        passwd.lines().find_map(|line| {
+    /// The home field of a passwd line for `uid`.
+    fn home_in(text: &str, uid: &str) -> Option<PathBuf> {
+        text.lines().find_map(|line| {
             let fields: Vec<&str> = line.split(':').collect();
-            (fields.len() >= 7 && fields[2] == uid && fields[5].starts_with('/'))
-                .then(|| PathBuf::from(fields[5]).join(".config"))
+            (fields.len() >= 7 && fields[2] == uid && fields[5].starts_with('/')).then(|| PathBuf::from(fields[5]))
         })
+    }
+
+    /// The home of the user this process runs as (`/proc/self` belongs to
+    /// that user): from `getent`, which also knows directory users (LDAP,
+    /// SSSD), at its usual place or NixOS's, else from `/etc/passwd`.
+    pub fn config_base() -> Result<PathBuf, String> {
+        let uid = fs::metadata("/proc/self")
+            .map_err(|e| format!("cannot read /proc/self: {e}"))?
+            .uid()
+            .to_string();
+        for getent in ["/usr/bin/getent", "/run/current-system/sw/bin/getent"] {
+            if let Ok(output) = Command::new(getent).args(["passwd", &uid]).output()
+                && output.status.success()
+                && let Some(home) = home_in(&String::from_utf8_lossy(&output.stdout), &uid)
+            {
+                return Ok(home.join(".config"));
+            }
+        }
+        let passwd = fs::read_to_string("/etc/passwd").map_err(|e| format!("cannot read /etc/passwd: {e}"))?;
+        home_in(&passwd, &uid)
+            .map(|home| home.join(".config"))
+            .ok_or_else(|| format!("neither getent nor /etc/passwd knows user {uid}"))
     }
 }
 
@@ -98,27 +131,38 @@ mod os {
 mod os {
     use std::{path::PathBuf, process::Command};
 
-    fn run(program: &str, args: &[&str]) -> Option<String> {
-        let output = Command::new(program).args(args).output().ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    fn run(program: &str, args: &[&str]) -> Result<String, String> {
+        let output = Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|e| format!("cannot run {program}: {e}"))?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(format!("{program} failed"))
+        }
     }
 
     /// The account's home in Directory Services, found by this process's
     /// user ID.
-    pub fn config_base() -> Option<PathBuf> {
+    pub fn config_base() -> Result<PathBuf, String> {
         let uid = run("/usr/bin/id", &["-u"])?.trim().to_string();
         let found = run("/usr/bin/dscl", &[".", "-search", "/Users", "UniqueID", &uid])?;
-        let name = found.split_whitespace().next()?.to_string();
+        let name = found
+            .split_whitespace()
+            .next()
+            .ok_or_else(|| format!("dscl knows no user {uid}"))?
+            .to_string();
         let home = run(
             "/usr/bin/dscl",
             &[".", "-read", &format!("/Users/{name}"), "NFSHomeDirectory"],
         )?;
-        let home = home.split_once(':')?.1.trim();
-        home.starts_with('/')
-            .then(|| PathBuf::from(home).join("Library/Application Support"))
+        let home = home.split_once(':').map(|(_, h)| h.trim()).unwrap_or_default();
+        if home.starts_with('/') {
+            Ok(PathBuf::from(home).join("Library/Application Support"))
+        } else {
+            Err(format!("dscl gave no home for {name}"))
+        }
     }
 }
 
@@ -126,15 +170,13 @@ mod os {
 /// for, so no power that needs the per-user half can be allowed.
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod os {
-    pub fn config_base() -> Option<std::path::PathBuf> {
-        None
+    pub fn config_base() -> Result<std::path::PathBuf, String> {
+        Err("this build does not know how to ask this operating system".into())
     }
 }
 
 pub fn path() -> Result<PathBuf> {
-    dir()
-        .map(|d| d.join("allow.ini"))
-        .context("cannot find the per-user config folder")
+    Ok(dir()?.join("allow.ini"))
 }
 
 /// A spec folder as the file names it: absolute, forward slashes, no
@@ -216,6 +258,11 @@ pub fn find<'a>(entries: &'a [Entry], spec: &Path) -> Option<&'a Entry> {
 
 /// Powers granted at launch that this spec does not allow.
 pub fn missing(spec: &Path, granted: &[&str]) -> Result<Vec<String>> {
+    // No power asked for, nothing to look up: a server without powers
+    // starts even where the folder cannot be found.
+    if granted.is_empty() {
+        return Ok(Vec::new());
+    }
     let entries = load()?;
     let allowed = find(&entries, spec).map(|e| e.allow.clone()).unwrap_or_default();
     Ok(granted
@@ -270,7 +317,11 @@ mod tests {
     #[test]
     fn the_os_reports_a_config_folder() {
         let base = super::os::config_base().expect("the OS reports a per-user config folder");
-        assert!(base.is_absolute(), "{}", base.display());
+        assert!(
+            base.is_absolute() && !base.to_string_lossy().contains('%'),
+            "{}",
+            base.display()
+        );
     }
 
     use super::*;

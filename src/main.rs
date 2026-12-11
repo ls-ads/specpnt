@@ -1137,10 +1137,13 @@ fn run(args: Args) -> Result<ExitCode> {
             let missing = allow::missing(&spec.home.dir, &granted)?;
             if !missing.is_empty() {
                 let flags: Vec<String> = missing.iter().map(|p| format!("--allow-{p}")).collect();
+                // Name the file read: a packaged host (MSIX) may see a
+                // different folder from the one `config set` wrote.
                 bail!(
-                    "{} granted at launch, but this spec does not allow {} for agents. Allow it with \
+                    "{} granted at launch, but {} does not allow {} for this spec. Allow it with \
                      `specpnt config set {} --allow {}` (you type the project's name), or start without it",
                     flags.join(" "),
+                    allow::path()?.display(),
                     missing.join(", "),
                     spec.home.dir.display(),
                     missing.join(",")
@@ -1228,7 +1231,7 @@ fn config(args: &Args, command: &ConfigCommand, json_out: bool) -> Result<ExitCo
     let entry = |e: &allow::Entry| json!({"spec": e.spec, "allow": e.allow});
     match command {
         ConfigCommand::Path => {
-            let dir = allow::dir().context("cannot find the per-user config folder")?;
+            let dir = allow::dir()?;
             if json_out {
                 print_json(&json!({"path": dir.display().to_string()}));
             } else {

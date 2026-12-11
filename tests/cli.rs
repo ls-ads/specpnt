@@ -241,7 +241,7 @@ fn a_power_needs_both_the_launch_flag_and_the_per_user_allowance() {
     assert!(!refused.status.success());
     let error = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        error.contains("--allow-content") && error.contains("specpnt config set"),
+        error.contains("--allow-content") && error.contains("specpnt config set") && error.contains("allow.ini"),
         "{error}"
     );
 
