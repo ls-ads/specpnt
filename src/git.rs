@@ -64,19 +64,52 @@ pub fn branch(dir: &Path) -> Option<String> {
     run(command, "read the branch").ok().map(|o| text(&o))
 }
 
-fn tracked(dir: &Path, path: &Path) -> bool {
+/// Every path git tracks, exactly as git spells it.
+fn tracked_paths(dir: &Path) -> std::collections::HashSet<String> {
     let mut command = git(dir);
-    command.args(["ls-files", "--error-unmatch", "--"]).arg(path);
-    command.output().is_ok_and(|o| o.status.success())
+    command.args(["ls-files", "-z"]);
+    command
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split('\0')
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// True when `path` is on disk with exactly this spelling. On Windows and
+/// macOS `readme.md` also "exists" when the file is `README.md`, and git
+/// refuses a path spelt in a case it does not know.
+fn exists_exactly(dir: &Path, path: &Path) -> bool {
+    let mut here = dir.to_path_buf();
+    for part in path.components() {
+        let name = part.as_os_str();
+        let Ok(entries) = std::fs::read_dir(&here) else {
+            return false;
+        };
+        if !entries.filter_map(Result::ok).any(|e| e.file_name() == name) {
+            return false;
+        }
+        here.push(name);
+    }
+    true
+}
+
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 /// Commit exactly `paths` (relative to the spec), including any of them
 /// that were deleted. Returns the new commit, or nothing when none of them
 /// changed.
 pub fn commit(dir: &Path, paths: &[PathBuf], message: &str) -> Result<Option<String>> {
+    let tracked = tracked_paths(dir);
     let paths: Vec<&PathBuf> = paths
         .iter()
-        .filter(|p| dir.join(p).exists() || tracked(dir, p))
+        .filter(|p| exists_exactly(dir, p) || tracked.contains(&slashed(p)))
         .collect();
     if paths.is_empty() {
         return Ok(None);

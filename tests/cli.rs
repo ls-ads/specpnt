@@ -169,3 +169,29 @@ fn the_mcp_server_answers_on_stdio() {
     let history = specpnt(&root.0, &["log", "CORE-001"]);
     assert!(history.contains("mcp"), "{history}");
 }
+
+#[test]
+fn a_removal_spelt_in_another_case_does_not_block_commits() {
+    let root = Folder::new("case");
+    let spec = root.0.join("spec");
+    fs::create_dir_all(spec.join("evidence")).unwrap();
+    git(&spec, &["init", "-q", "-b", "main"]);
+    identity(&spec);
+    fs::write(spec.join("evidence/README.md"), "the person's own\n").unwrap();
+    git(&spec, &["add", "evidence/README.md"]);
+    git(&spec, &["commit", "-q", "-m", "evidence"]);
+    specpnt(&root.0, &["init"]);
+    // As an older specpnt left it: a removed lowercase file whose name, on
+    // Windows and macOS, is also the tracked README.md.
+    let manifest = spec.join(".specpnt/manifest.json");
+    let mut value: serde_json::Value = serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    value["removed"] = serde_json::json!(["evidence/readme.md"]);
+    fs::write(&manifest, value.to_string()).unwrap();
+    let added = specpnt(&root.0, &["area", "add", "CORE", "--title", "the core"]);
+    assert!(added.contains("committed"), "{added}");
+    assert_eq!(
+        fs::read_to_string(spec.join("evidence/README.md")).unwrap(),
+        "the person's own\n"
+    );
+    assert!(git(&spec, &["status", "--porcelain"]).trim().is_empty());
+}

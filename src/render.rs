@@ -381,7 +381,11 @@ pub fn write(home: &Home, files: &BTreeMap<String, String>, take_over: bool, for
     }
     manifest
         .removed
-        .retain(|p| !next.files.contains_key(p) && !next.removed.contains(p));
+        .retain(|p| !next.files.keys().any(|f| f.eq_ignore_ascii_case(p)) && !next.removed.contains(p));
+    // A removal that is now another spelling of a file specpnt writes (only
+    // the case differs) is not a removal: that file is there.
+    next.removed
+        .retain(|p| !next.files.keys().any(|f| f.eq_ignore_ascii_case(p)));
     next.removed.extend(manifest.removed.drain(..).take(200));
     next.save(home)?;
     Ok(report)
