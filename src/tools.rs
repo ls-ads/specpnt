@@ -41,6 +41,9 @@ fn message() -> Value {
 fn status() -> Value {
     json!({"enum": ["proposed", "accepted", "built", "dropped"]})
 }
+fn ids() -> Value {
+    json!({"type": ["array", "string"], "items": {"type": "string"}, "description": "One or more IDs."})
+}
 fn priority() -> Value {
     json!({"enum": ["must", "should", "could"]})
 }
@@ -55,6 +58,14 @@ pub const TOOLS: &[Tool] = &[
         required: &[],
     },
     Tool {
+        name: "show",
+        description: "Any one item by its key: a requirement (SAFE-003), decision (D-002, Q-001), milestone (M1), \
+                      area (SAFE) or document (vision). With its version, to pass as expect_version, and history.",
+        write: false,
+        properties: || json!({"key": s()}),
+        required: &["key"],
+    },
+    Tool {
         name: "list_requirements",
         description: "Requirements, filtered. `open` lists those proposed or accepted (not built, not dropped).",
         write: false,
@@ -64,13 +75,6 @@ pub const TOOLS: &[Tool] = &[
                    "query": d("Text to look for in the ID, statement, why or note.")})
         },
         required: &[],
-    },
-    Tool {
-        name: "get_requirement",
-        description: "One requirement, its version (pass it as expect_version when editing) and its history.",
-        write: false,
-        properties: || json!({"id": d("Such as SAFE-003.")}),
-        required: &["id"],
     },
     Tool {
         name: "add_requirement",
@@ -88,7 +92,7 @@ pub const TOOLS: &[Tool] = &[
         required: &["area", "statement"],
     },
     Tool {
-        name: "update_requirement",
+        name: "edit_requirement",
         description: "Change a requirement's text, priority, milestone or note. Once accepted, its statement, \
                       priority and milestone are the owner's to change.",
         write: true,
@@ -100,15 +104,33 @@ pub const TOOLS: &[Tool] = &[
         required: &["id"],
     },
     Tool {
-        name: "set_status",
-        description: "Move requirements to proposed, accepted (owner only), built (cite the proof in note) or \
-                      dropped (with a reason).",
+        name: "accept",
+        description: "Accept requirements or decisions: the owner's call (--allow-accept over MCP). Accepting a \
+                      decision marks what it supersedes.",
         write: true,
-        properties: || {
-            json!({"ids": {"type": ["array", "string"], "items": s(), "description": "One or more IDs."},
-                   "status": status(), "note": s(), "reason": s(), "message": message()})
-        },
-        required: &["ids", "status"],
+        properties: || json!({"ids": ids(), "message": message()}),
+        required: &["ids"],
+    },
+    Tool {
+        name: "build",
+        description: "Mark requirements built, citing in `note` the test or record that proves it.",
+        write: true,
+        properties: || json!({"ids": ids(), "note": d("What proves it built."), "message": message()}),
+        required: &["ids", "note"],
+    },
+    Tool {
+        name: "propose",
+        description: "Put requirements or decisions back to proposed.",
+        write: true,
+        properties: || json!({"ids": ids(), "message": message()}),
+        required: &["ids"],
+    },
+    Tool {
+        name: "drop",
+        description: "Drop requirements, saying why. Their IDs are never reused.",
+        write: true,
+        properties: || json!({"ids": ids(), "reason": s(), "message": message()}),
+        required: &["ids", "reason"],
     },
     Tool {
         name: "list_areas",
@@ -125,7 +147,7 @@ pub const TOOLS: &[Tool] = &[
         required: &["code", "title"],
     },
     Tool {
-        name: "update_area",
+        name: "edit_area",
         description: "Change an area's title, description or order.",
         write: true,
         properties: || json!({"code": s(), "title": s(), "about": s(), "position": i("Order in the index."), "message": message()}),
@@ -137,13 +159,6 @@ pub const TOOLS: &[Tool] = &[
         write: false,
         properties: || json!({"status": {"enum": ["open", "proposed", "accepted", "superseded"]}, "query": s()}),
         required: &[],
-    },
-    Tool {
-        name: "get_decision",
-        description: "One decision with its history.",
-        write: false,
-        properties: || json!({"id": s()}),
-        required: &["id"],
     },
     Tool {
         name: "add_decision",
@@ -161,17 +176,18 @@ pub const TOOLS: &[Tool] = &[
         required: &["title"],
     },
     Tool {
-        name: "update_decision",
-        description: "Edit an open or proposed decision.",
+        name: "edit_decision",
+        description: "Edit an open or proposed decision, or move it between open and proposed. Accepting is `accept`.",
         write: true,
         properties: || {
-            json!({"id": s(), "title": s(), "body": s(), "expect_version": i("Refuse if changed since."),
+            json!({"id": s(), "title": s(), "body": s(), "status": {"enum": ["open", "proposed"]},
+                   "expect_version": i("Refuse if changed since."),
                    "force": b("Owner only: fix a typo in an accepted decision."), "message": message()})
         },
         required: &["id"],
     },
     Tool {
-        name: "add_decision_note",
+        name: "add_note",
         description: "Add a dated note to a decision, accepted ones included: a later remark, a correction of \
                       scope, a pointer. It never changes what was decided; to change that, supersede it.",
         write: true,
@@ -179,25 +195,11 @@ pub const TOOLS: &[Tool] = &[
         required: &["id", "text"],
     },
     Tool {
-        name: "set_decision_status",
-        description: "Open, propose or accept (owner only) a decision. Accepting one marks what it supersedes.",
-        write: true,
-        properties: || json!({"id": s(), "status": {"enum": ["open", "proposed", "accepted"]}, "message": message()}),
-        required: &["id", "status"],
-    },
-    Tool {
         name: "list_milestones",
         description: "Milestones in order, with their requirement counts.",
         write: false,
         properties: || json!({}),
         required: &[],
-    },
-    Tool {
-        name: "get_milestone",
-        description: "A milestone and its requirements.",
-        write: false,
-        properties: || json!({"id": s()}),
-        required: &["id"],
     },
     Tool {
         name: "set_milestone",
@@ -218,14 +220,7 @@ pub const TOOLS: &[Tool] = &[
         required: &[],
     },
     Tool {
-        name: "read_document",
-        description: "A document's Markdown and version.",
-        write: false,
-        properties: || json!({"slug": d("Such as vision or built/m0.")}),
-        required: &["slug"],
-    },
-    Tool {
-        name: "write_document",
+        name: "set_document",
         description: "Create or replace a document. Only the fields given change. `position` places it in the \
                       read order; null takes it out.",
         write: true,
@@ -237,7 +232,7 @@ pub const TOOLS: &[Tool] = &[
         required: &["slug"],
     },
     Tool {
-        name: "delete_document",
+        name: "remove_document",
         description: "Delete a document. Its history stays, and revert brings it back.",
         write: true,
         properties: || json!({"slug": s(), "message": message()}),
@@ -251,7 +246,7 @@ pub const TOOLS: &[Tool] = &[
         required: &[],
     },
     Tool {
-        name: "history",
+        name: "log",
         description: "Revisions, newest first: of one item when key is given.",
         write: false,
         properties: || {
@@ -347,7 +342,7 @@ const PAGED: &[&str] = &[
     "list_decisions",
     "list_milestones",
     "list_documents",
-    "history",
+    "log",
     "search",
     "export",
 ];
@@ -358,13 +353,73 @@ const MAX_PAGE: i64 = 1000;
 /// or open their own.
 const OWN_CHANGE: &[&str] = &["apply", "render", "sync", "set_settings"];
 
+/// The power an agent needs for an operation (D-009). Reading what the
+/// tool generated and proposing into the owner's queue need none.
+pub fn power(name: &str) -> Option<&'static str> {
+    match name {
+        "show" | "search" | "export" => Some("content"),
+        "accept" => Some("accept"),
+        "edit_requirement" | "build" | "propose" | "drop" | "add_area" | "edit_area" | "edit_decision"
+        | "set_milestone" | "set_document" | "remove_document" | "set_project" | "revert" | "apply" | "render"
+        | "set_settings" => Some("write"),
+        _ => None,
+    }
+}
+
+fn has(spec: &Spec, power: &str) -> bool {
+    match power {
+        "content" => spec.content_power,
+        "write" => spec.write_power,
+        "accept" => spec.owner_powers,
+        "push" => spec.push_power,
+        _ => false,
+    }
+}
+
+/// Fields that hold text the owner wrote, or what is derived from it. An
+/// agent without content sees ids, kinds, statuses and counts only
+/// (convention 8.2, MCP-003).
+const TEXT: &[&str] = &[
+    "title",
+    "statement",
+    "body",
+    "why",
+    "note",
+    "reason",
+    "about",
+    "goal",
+    "evidence",
+    "message",
+    "text",
+    "notes",
+    "name",
+    "owner",
+    "when",
+    "conventions",
+    "query",
+    "changes",
+];
+
+fn redact(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(k, _)| !TEXT.contains(&k.as_str()))
+                .map(|(k, v)| (k, redact(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact).collect()),
+        other => other,
+    }
+}
+
 /// MCP tool annotations (convention 7.4). Every change is a revision that
 /// `revert` undoes, so nothing here is destructive.
 pub fn annotations(tool: &Tool) -> Value {
     let idempotent = !tool.write
         || !matches!(
             tool.name,
-            "add_requirement" | "add_area" | "add_decision" | "add_decision_note" | "revert" | "apply"
+            "add_requirement" | "add_area" | "add_decision" | "add_note" | "revert" | "apply"
         );
     json!({"readOnlyHint": !tool.write, "destructiveHint": false, "idempotentHint": idempotent,
            "openWorldHint": tool.name == "sync"})
@@ -382,24 +437,18 @@ pub fn find(name: &str) -> Option<&'static Tool> {
 
 pub fn schema(tool: &Tool) -> Value {
     let mut properties = (tool.properties)();
-    if let Some(map) = properties.as_object_mut() {
-        if tool.name == "set_status" {
-            map.insert(
-                "id".into(),
-                json!({"type": "string", "description": "One ID (or use ids)."}),
-            );
-        }
-        if PAGED.contains(&tool.name) {
-            map.insert(
-                "limit".into(),
-                json!({"type": "integer", "minimum": 1, "maximum": MAX_PAGE,
-                       "description": format!("Page size; {PAGE} when left out.")}),
-            );
-            map.insert(
-                "cursor".into(),
-                json!({"type": "string", "description": "From the last page's next_cursor."}),
-            );
-        }
+    if let Some(map) = properties.as_object_mut()
+        && PAGED.contains(&tool.name)
+    {
+        map.insert(
+            "limit".into(),
+            json!({"type": "integer", "minimum": 1, "maximum": MAX_PAGE,
+                   "description": format!("Page size; {PAGE} when left out.")}),
+        );
+        map.insert(
+            "cursor".into(),
+            json!({"type": "string", "description": "From the last page's next_cursor."}),
+        );
     }
     json!({"type": "object", "properties": properties, "required": tool.required, "additionalProperties": false})
 }
@@ -508,7 +557,7 @@ fn check_arguments(tool: &Tool, args: &Value) -> Result<()> {
         }
     }
     for required in tool.required {
-        if map.get(*required).is_none_or(Value::is_null) && !(tool.name == "set_status" && map.contains_key("id")) {
+        if map.get(*required).is_none_or(Value::is_null) {
             bail!("{} needs `{required}`", tool.name);
         }
     }
@@ -534,12 +583,7 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             };
             json!(spec.requirements(&filter)?)
         }
-        "get_requirement" => {
-            let r = spec.requirement(&need(a, "id")?)?;
-            let mut value = with_version(spec, REQUIREMENT, &r.id, &r)?;
-            value["history"] = history_of(spec, REQUIREMENT, &r.id)?;
-            value
-        }
+        "show" => show(spec, &need(a, "key")?)?,
         "add_requirement" => {
             let r = spec.add_requirement(NewRequirement {
                 id: text(a, "id"),
@@ -555,7 +599,7 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             })?;
             with_version(spec, REQUIREMENT, &r.id.clone(), r)?
         }
-        "update_requirement" => {
+        "edit_requirement" => {
             let r = spec.update_requirement(
                 &need(a, "id")?,
                 RequirementEdit {
@@ -570,16 +614,30 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             )?;
             with_version(spec, REQUIREMENT, &r.id.clone(), r)?
         }
-        "set_status" => {
-            let status = Status::parse(&need(a, "status")?)?;
-            let mut ids = list(a, "ids");
-            ids.extend(list(a, "id"));
+        "accept" | "build" | "propose" | "drop" => {
+            let ids = list(a, "ids");
             if ids.is_empty() {
-                bail!("say which requirements: ids");
+                bail!("say which: ids");
             }
             let mut done = Vec::new();
             for id in ids {
-                done.push(spec.set_status(&id, status, text(a, "note"), text(a, "reason"))?);
+                let id = id.trim().to_ascii_uppercase();
+                if crate::model::split_decision_id(&id).is_ok() {
+                    let to = match name {
+                        "accept" => DecisionStatus::Accepted,
+                        "propose" => DecisionStatus::Proposed,
+                        _ => bail!("{id} is a decision: `{name}` is for requirements"),
+                    };
+                    done.push(json!(spec.set_decision_status(&id, to)?));
+                } else {
+                    let to = match name {
+                        "accept" => Status::Accepted,
+                        "build" => Status::Built,
+                        "propose" => Status::Proposed,
+                        _ => Status::Dropped,
+                    };
+                    done.push(json!(spec.set_status(&id, to, text(a, "note"), text(a, "reason"))?));
+                }
             }
             json!(done)
         }
@@ -604,7 +662,7 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             &text(a, "about").unwrap_or_default(),
             int(a, "position"),
         )?),
-        "update_area" => json!(spec.update_area(
+        "edit_area" => json!(spec.update_area(
             &need(a, "code")?,
             text(a, "title"),
             text(a, "about"),
@@ -624,12 +682,6 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                     .collect::<Vec<_>>()
             )
         }
-        "get_decision" => {
-            let d = spec.decision(&need(a, "id")?)?;
-            let mut value = with_version(spec, DECISION, &d.id, &d)?;
-            value["history"] = history_of(spec, DECISION, &d.id)?;
-            value
-        }
         "add_decision" => {
             let d = spec.add_decision(NewDecision {
                 id: text(a, "id"),
@@ -642,17 +694,23 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             })?;
             with_version(spec, DECISION, &d.id.clone(), d)?
         }
-        "update_decision" => json!(spec.update_decision(
-            &need(a, "id")?,
-            text(a, "title"),
-            text(a, "body"),
-            int(a, "expect_version"),
-            flag(a, "force").unwrap_or(false),
-        )?),
-        "add_decision_note" => json!(spec.add_decision_note(&need(a, "id")?, &need(a, "text")?, text(a, "date"))?),
-        "set_decision_status" => {
-            json!(spec.set_decision_status(&need(a, "id")?, DecisionStatus::parse(&need(a, "status")?)?)?)
+        "edit_decision" => {
+            let id = need(a, "id")?;
+            if text(a, "title").is_some() || text(a, "body").is_some() {
+                spec.update_decision(
+                    &id,
+                    text(a, "title"),
+                    text(a, "body"),
+                    int(a, "expect_version"),
+                    flag(a, "force").unwrap_or(false),
+                )?;
+            }
+            if let Some(status) = text(a, "status") {
+                spec.set_decision_status(&id, DecisionStatus::parse(&status)?)?;
+            }
+            json!(spec.decision(&id)?)
         }
+        "add_note" => json!(spec.add_decision_note(&need(a, "id")?, &need(a, "text")?, text(a, "date"))?),
         "list_milestones" => {
             let s = spec.snapshot()?;
             json!(
@@ -667,16 +725,6 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                     })
                     .collect::<Vec<_>>()
             )
-        }
-        "get_milestone" => {
-            let m = spec.milestone(&need(a, "id")?)?;
-            let requirements = spec.requirements(&Filter {
-                milestone: Some(m.id.clone()),
-                ..Filter::default()
-            })?;
-            let mut value = json!(m);
-            value["requirements"] = json!(requirements);
-            value
         }
         "set_milestone" => json!(spec.set_milestone(
             &need(a, "id")?,
@@ -699,11 +747,7 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                 )
                 .collect::<Vec<_>>()
         ),
-        "read_document" => {
-            let d = spec.document(&need(a, "slug")?)?;
-            with_version(spec, DOCUMENT, &d.slug.clone(), d)?
-        }
-        "write_document" => {
+        "set_document" => {
             let position = match a.get("position") {
                 None => None,
                 Some(Value::Null) => Some(None),
@@ -721,15 +765,15 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             )?;
             with_version(spec, DOCUMENT, &d.slug.clone(), d)?
         }
-        "delete_document" => {
+        "remove_document" => {
             spec.delete_document(&need(a, "slug")?)?;
-            json!({"deleted": need(a, "slug")?})
+            json!({"removed": need(a, "slug")?})
         }
         "set_project" => {
             spec.set_project(text(a, "name"), text(a, "owner"))?;
             json!(spec.project()?)
         }
-        "history" => json!(
+        "log" => json!(
             spec.history(
                 text(a, "kind").as_deref(),
                 text(a, "key").map(|k| k.trim().to_string()).as_deref(),
@@ -766,6 +810,54 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
     })
 }
 
+/// One item by its key, whatever kind it is (convention 2.7).
+fn show(spec: &mut Spec, key: &str) -> Result<Value> {
+    let upper = key.trim().to_ascii_uppercase();
+    let mut value = if crate::model::split_requirement_id(&upper).is_ok() {
+        let r = spec.requirement(&upper)?;
+        let mut v = with_version(spec, REQUIREMENT, &r.id, &r)?;
+        v["kind"] = json!(REQUIREMENT);
+        v["history"] = history_of(spec, REQUIREMENT, &r.id)?;
+        v
+    } else if crate::model::split_decision_id(&upper).is_ok() {
+        let d = spec.decision(&upper)?;
+        let mut v = with_version(spec, DECISION, &d.id, &d)?;
+        v["kind"] = json!(DECISION);
+        v["history"] = history_of(spec, DECISION, &d.id)?;
+        v
+    } else if crate::model::check_milestone_id(&upper).is_ok() && spec.milestone(&upper).is_ok() {
+        let m = spec.milestone(&upper)?;
+        let requirements = spec.requirements(&Filter {
+            milestone: Some(m.id.clone()),
+            ..Filter::default()
+        })?;
+        let mut v = json!(m);
+        v["kind"] = json!(MILESTONE);
+        v["requirements"] = json!(requirements);
+        v
+    } else if spec.area(&upper).is_ok() {
+        let requirements = spec.requirements(&Filter {
+            area: Some(upper.clone()),
+            ..Filter::default()
+        })?;
+        let mut v = json!(spec.area(&upper)?);
+        v["kind"] = json!(AREA);
+        v["requirements"] = json!(requirements);
+        v
+    } else {
+        let d = spec.document(key.trim()).map_err(|_| {
+            anyhow!("nothing has the key `{key}`: give a requirement, decision, milestone, area or document")
+        })?;
+        let mut v = with_version(spec, DOCUMENT, &d.slug.clone(), d)?;
+        v["kind"] = json!(DOCUMENT);
+        v
+    };
+    if let Some(map) = value.as_object_mut() {
+        map.entry("key").or_insert(json!(upper));
+    }
+    Ok(value)
+}
+
 /// Where the spec stands, from local state only (convention 4): no
 /// remote calls, and no paths or remote addresses (convention 5.2).
 fn spec_status(spec: &Spec) -> Result<Value> {
@@ -787,7 +879,7 @@ fn spec_status(spec: &Spec) -> Result<Value> {
                "uncommitted": git::status(&spec.home.dir).unwrap_or_default().len()})
     });
     Ok(json!({
-        "project": snapshot.project.name,
+        "project": {"name": snapshot.project.name},
         "requirements": crate::spec::Snapshot::counts(snapshot.requirements.iter()),
         "decisions": snapshot.decisions.len(),
         "milestones": snapshot.milestones.len(),
@@ -860,6 +952,14 @@ fn envelope(result: Value, outcome: &crate::spec::Outcome) -> Value {
 pub fn run(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
     let tool = find(name).ok_or_else(|| anyhow!("there is no operation `{name}`; `specpnt tools` lists them"))?;
     check_arguments(tool, args)?;
+    if let Some(power) = power(name)
+        && !has(spec, power)
+    {
+        bail!(
+            "`{name}` needs --allow-{power}, which the person grants when starting `specpnt mcp` and allows for \
+             this spec with `specpnt config set`"
+        );
+    }
     let message = text(args, "message").unwrap_or_default();
     let value = if !tool.write {
         spec.refresh()?;
@@ -923,6 +1023,7 @@ pub fn run(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             _ => bail!("internal: `{name}` has no runner"),
         }
     };
+    let value = if spec.content_power { value } else { redact(value) };
     Ok(compact(value))
 }
 
@@ -991,13 +1092,13 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("must be a boolean"), "{error:#}");
-        assert!(call(&mut spec, "set_status", &json!({"ids": "SAFE-003", "status": "done"})).is_err());
+        assert!(call(&mut spec, "build", &json!({"ids": "SAFE-003"})).is_err());
         // An accepted decision still takes a dated note.
         let (_, outcome) = spec
             .change("", |s| {
                 call(
                     s,
-                    "add_decision_note",
+                    "add_note",
                     &json!({"id": "D-007", "text": "Scope narrowed.", "date": "2026-12-11"}),
                 )
             })
@@ -1046,7 +1147,7 @@ mod tests {
         assert_eq!(rest["items"].as_array().unwrap().len(), 1);
         assert!(rest.get("next_cursor").is_none());
         // Out of range is refused, not clamped.
-        let error = run(&mut spec, "history", &json!({"limit": 0})).unwrap_err();
+        let error = run(&mut spec, "log", &json!({"limit": 0})).unwrap_err();
         assert!(format!("{error:#}").contains("from 1 to 1000"), "{error:#}");
         // apply, check, status and settings are operations too.
         let applied = run(
@@ -1058,7 +1159,7 @@ mod tests {
         assert_eq!(applied["result"]["results"].as_array().unwrap().len(), 1);
         assert!(run(&mut spec, "apply", &json!({"operations": [{"op": "sync"}]})).is_err());
         assert_eq!(run(&mut spec, "check", &json!({})).unwrap()["errors"], json!(0));
-        assert_eq!(run(&mut spec, "status", &json!({})).unwrap()["project"], "demo");
+        assert_eq!(run(&mut spec, "status", &json!({})).unwrap()["project"]["name"], "demo");
         let off = run(&mut spec, "set_settings", &json!({"auto_commit": false})).unwrap();
         assert_eq!(off["result"]["auto_commit"], false);
         assert!(run(&mut spec, "set_settings", &json!({"auto_commit": "maybe"})).is_err());

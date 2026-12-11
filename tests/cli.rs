@@ -195,3 +195,69 @@ fn a_removal_spelt_in_another_case_does_not_block_commits() {
     );
     assert!(git(&spec, &["status", "--porcelain"]).trim().is_empty());
 }
+
+/// A power granted at launch takes effect only when the person also allowed
+/// it for that spec, outside the project; otherwise the server will not start.
+#[test]
+fn a_power_needs_both_the_launch_flag_and_the_per_user_allowance() {
+    let root = Folder::new("cogrant");
+    let project = root.0.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let config = root.0.join("config");
+    let home = root.0.join("home");
+    specpnt(&project, &["init", "--name", "demo"]);
+    let start = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+            .current_dir(&project)
+            .env_remove("SPECPNT_SPEC")
+            .env("APPDATA", &config)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("HOME", &home)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                concat!(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"show","arguments":{"key":"README"}}}"#,
+                    "\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let refused = start(&["mcp", "--allow-content"]);
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("--allow-content") && error.contains("specpnt config set"),
+        "{error}"
+    );
+
+    // The person allows it (`config set` asks on a terminal; a test writes the file).
+    let dir = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/specpnt")
+    } else {
+        config.join("specpnt")
+    };
+    fs::create_dir_all(&dir).unwrap();
+    let spec = fs::canonicalize(project.join("spec")).unwrap();
+    let spec = spec.to_string_lossy().replace('\\', "/");
+    let spec = spec.strip_prefix("//?/").unwrap_or(&spec).to_string();
+    fs::write(dir.join("allow.ini"), format!("[{spec}]\nallow = content\n")).unwrap();
+    let served = start(&["mcp", "--allow-content"]);
+    assert!(served.status.success(), "{}", String::from_utf8_lossy(&served.stderr));
+    let text = String::from_utf8_lossy(&served.stdout);
+    assert!(
+        text.contains(r#"\"kind\":\"document\""#) && text.contains("isError\":false"),
+        "{text}"
+    );
+}

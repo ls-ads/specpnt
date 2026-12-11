@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Map, Value, json};
 
 use specpnt::{
-    git,
+    allow, git,
     home::Home,
     install, mcp, model,
     render::{self, path_of},
@@ -92,21 +92,20 @@ enum Command {
     Requirement(RequirementCommand),
     /// Show any item: a requirement, decision, milestone, area or document.
     Show { key: String },
-    /// Accept requirements (the owner's call).
+    /// Accept requirements or decisions (the owner's call).
     Accept {
         #[arg(required = true)]
         ids: Vec<String>,
-        #[arg(long)]
-        note: Option<String>,
     },
     /// Mark requirements built, citing what proves it.
-    Built {
+    Build {
         #[arg(required = true)]
         ids: Vec<String>,
-        #[arg(long)]
-        note: Option<String>,
+        /// The test or record that proves it.
+        #[arg(long, required = true)]
+        note: String,
     },
-    /// Put requirements back to proposed.
+    /// Put requirements or decisions back to proposed.
     Propose {
         #[arg(required = true)]
         ids: Vec<String>,
@@ -127,21 +126,21 @@ enum Command {
     /// Milestones.
     #[command(subcommand, visible_alias = "ms")]
     Milestone(MilestoneCommand),
-    /// Documents: vision, architecture, built records ...
+    /// Dated notes on decisions.
     #[command(subcommand)]
-    Doc(DocCommand),
-    /// Set the project's name or owner.
-    Project {
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        owner: Option<String>,
-    },
+    Note(NoteCommand),
+    /// Documents: vision, architecture, built records ...
+    #[command(subcommand, visible_alias = "doc")]
+    Document(DocumentCommand),
+    /// The project's name and owner.
+    #[command(subcommand)]
+    Project(ProjectCommand),
     /// Revisions, newest first, of everything or of one item.
     Log {
         key: Option<String>,
-        #[arg(long, default_value_t = 50)]
-        limit: i64,
+        /// requirement, decision, milestone, document, area or project.
+        #[arg(long)]
+        kind: Option<String>,
     },
     /// Put an item back as it was before a revision.
     Revert { revision: String },
@@ -180,13 +179,47 @@ enum Command {
     Settings(SettingsCommand),
     /// Serve MCP on stdio for an agent harness.
     Mcp {
-        /// Let the agent accept requirements and decisions and mark what the owner said.
+        /// Let the agent receive the spec's text (also allowed per user: `specpnt config set`).
+        #[arg(long)]
+        allow_content: bool,
+        /// Let the agent change or remove what exists, revert and apply (also allowed per user).
+        #[arg(long)]
+        allow_write: bool,
+        /// Let the agent accept requirements and decisions and mark what the owner said (also allowed per user).
         #[arg(long)]
         allow_accept: bool,
         /// Let the agent push the spec repository.
         #[arg(long)]
         allow_push: bool,
     },
+    /// Per-user setup outside any project: which specs let an agent's powers take effect.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// The folder specpnt's per-user files are in.
+    Path,
+    /// Every spec that allows agent powers.
+    List,
+    /// What one spec allows (default: the spec here).
+    Show { spec: Option<PathBuf> },
+    /// Allow agent powers on a spec: content, write, accept. Asks you to type the project's name.
+    Set {
+        spec: Option<PathBuf>,
+        #[arg(long, value_delimiter = ',', required = true, value_parser = ["content", "write", "accept"])]
+        allow: Vec<String>,
+    },
+    /// Stop allowing agent powers on a spec.
+    Remove {
+        spec: Option<PathBuf>,
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Say whether every listed spec still exists.
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -246,8 +279,13 @@ enum RequirementCommand {
         milestone: Option<String>,
         #[arg(long)]
         note: Option<String>,
+        /// The owner said this in their own words (owner only).
+        #[arg(long, conflicts_with = "no_said")]
+        said: bool,
+        /// Not the owner's own words.
         #[arg(long)]
-        said: Option<bool>,
+        no_said: bool,
+        /// Refuse if someone changed it since this version.
         #[arg(long)]
         expect_version: Option<i64>,
     },
@@ -281,6 +319,8 @@ enum DecisionCommand {
     List {
         #[arg(long)]
         status: Option<String>,
+        #[arg(long, short)]
+        query: Option<String>,
     },
     /// Record a decision (proposed) or, with --question, an open question.
     Add {
@@ -310,21 +350,38 @@ enum DecisionCommand {
         body: Option<String>,
         #[arg(long)]
         body_file: Option<PathBuf>,
+        /// open or proposed. Accepting is `specpnt accept`.
+        #[arg(long, value_parser = ["open", "proposed"])]
+        status: Option<String>,
+        /// Refuse if someone changed it since this version.
+        #[arg(long)]
+        expect_version: Option<i64>,
         /// Edit an accepted decision anyway (for a typo).
         #[arg(long)]
         force: bool,
     },
-    /// Accept a decision; what it supersedes is marked superseded.
-    Accept { id: String },
+}
+
+#[derive(Subcommand)]
+enum NoteCommand {
     /// Add a dated note to a decision, accepted ones included.
-    Note {
+    Add {
         id: String,
         text: String,
         #[arg(long)]
         date: Option<String>,
     },
-    /// Set a decision's status: open, proposed or accepted.
-    Status { id: String, status: String },
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+    /// Set the project's name or owner.
+    Set {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -365,12 +422,8 @@ enum SettingsCommand {
 }
 
 #[derive(Subcommand)]
-enum DocCommand {
+enum DocumentCommand {
     List,
-    /// Print a document's Markdown.
-    Show {
-        slug: String,
-    },
     /// Create or change a document.
     Set {
         slug: String,
@@ -380,19 +433,22 @@ enum DocCommand {
         body: Option<String>,
         /// Read the body from a file (`-` for stdin).
         #[arg(long)]
-        file: Option<PathBuf>,
+        body_file: Option<PathBuf>,
         /// Its place in the read order.
         #[arg(long)]
-        order: Option<i64>,
+        position: Option<i64>,
         /// Take it out of the read order.
-        #[arg(long, conflicts_with = "order")]
-        unordered: bool,
+        #[arg(long, conflicts_with = "position")]
+        no_position: bool,
         /// When to read it: "before any TUI work".
         #[arg(long)]
         when: Option<String>,
+        /// Refuse if someone changed it since this version.
+        #[arg(long)]
+        expect_version: Option<i64>,
     },
-    /// Delete a document (revert brings it back).
-    Rm {
+    /// Remove a document (revert brings it back).
+    Remove {
         slug: String,
     },
 }
@@ -651,10 +707,11 @@ fn run(args: Args) -> Result<ExitCode> {
                     milestone,
                     note,
                     said,
+                    no_said,
                     expect_version,
                 } => call(
                     &mut spec,
-                    "update_requirement",
+                    "edit_requirement",
                     arguments(vec![
                         ("id", Some(json!(id))),
                         ("statement", s(statement.clone())),
@@ -662,7 +719,7 @@ fn run(args: Args) -> Result<ExitCode> {
                         ("priority", s(priority.clone())),
                         ("milestone", s(milestone.clone())),
                         ("note", s(note.clone())),
-                        ("said", said.map(Value::Bool)),
+                        ("said", (*said || *no_said).then_some(json!(*said))),
                         ("expect_version", expect_version.map(|v| json!(v))),
                     ]),
                 ),
@@ -670,43 +727,23 @@ fn run(args: Args) -> Result<ExitCode> {
         }
         Command::Show { key } => {
             let mut spec = open(&args, "cli")?;
-            show(&mut spec, key, json_out)
+            call(&mut spec, "show", json!({"key": key}))
         }
-        Command::Accept { ids, note } => {
+        Command::Accept { ids } => {
             let mut spec = open(&args, "cli")?;
-            call(
-                &mut spec,
-                "set_status",
-                arguments(vec![
-                    ("ids", Some(json!(ids))),
-                    ("status", Some(json!("accepted"))),
-                    ("note", s(note.clone())),
-                ]),
-            )
+            call(&mut spec, "accept", json!({"ids": ids}))
         }
-        Command::Built { ids, note } => {
+        Command::Build { ids, note } => {
             let mut spec = open(&args, "cli")?;
-            call(
-                &mut spec,
-                "set_status",
-                arguments(vec![
-                    ("ids", Some(json!(ids))),
-                    ("status", Some(json!("built"))),
-                    ("note", s(note.clone())),
-                ]),
-            )
+            call(&mut spec, "build", json!({"ids": ids, "note": note}))
         }
         Command::Propose { ids } => {
             let mut spec = open(&args, "cli")?;
-            call(&mut spec, "set_status", json!({"ids": ids, "status": "proposed"}))
+            call(&mut spec, "propose", json!({"ids": ids}))
         }
         Command::Drop { ids, reason } => {
             let mut spec = open(&args, "cli")?;
-            call(
-                &mut spec,
-                "set_status",
-                json!({"ids": ids, "status": "dropped", "reason": reason}),
-            )
+            call(&mut spec, "drop", json!({"ids": ids, "reason": reason}))
         }
         Command::Area(command) => {
             let mut spec = open(&args, "cli")?;
@@ -734,7 +771,7 @@ fn run(args: Args) -> Result<ExitCode> {
                     position,
                 } => call(
                     &mut spec,
-                    "update_area",
+                    "edit_area",
                     arguments(vec![
                         ("code", Some(json!(code))),
                         ("title", s(title.clone())),
@@ -747,10 +784,10 @@ fn run(args: Args) -> Result<ExitCode> {
         Command::Decision(command) => {
             let mut spec = open(&args, "cli")?;
             match command {
-                DecisionCommand::List { status } => call(
+                DecisionCommand::List { status, query } => call(
                     &mut spec,
                     "list_decisions",
-                    arguments(vec![("status", s(status.clone()))]),
+                    arguments(vec![("status", s(status.clone())), ("query", s(query.clone()))]),
                 ),
                 DecisionCommand::Add {
                     title,
@@ -782,38 +819,37 @@ fn run(args: Args) -> Result<ExitCode> {
                     title,
                     body,
                     body_file,
+                    status,
+                    expect_version,
                     force,
                 } => {
                     let body = body_of(body.clone(), body_file.clone())?;
                     call(
                         &mut spec,
-                        "update_decision",
+                        "edit_decision",
                         arguments(vec![
                             ("id", Some(json!(id))),
                             ("title", s(title.clone())),
                             ("body", s(body)),
+                            ("status", s(status.clone())),
+                            ("expect_version", expect_version.map(|v| json!(v))),
                             ("force", force.then_some(json!(true))),
                         ]),
                     )
                 }
-                DecisionCommand::Note { id, text, date } => call(
-                    &mut spec,
-                    "add_decision_note",
-                    arguments(vec![
-                        ("id", Some(json!(id))),
-                        ("text", Some(json!(text))),
-                        ("date", s(date.clone())),
-                    ]),
-                ),
-                DecisionCommand::Accept { id } => call(
-                    &mut spec,
-                    "set_decision_status",
-                    json!({"id": id, "status": "accepted"}),
-                ),
-                DecisionCommand::Status { id, status } => {
-                    call(&mut spec, "set_decision_status", json!({"id": id, "status": status}))
-                }
             }
+        }
+        Command::Note(NoteCommand::Add { id, text, date }) => {
+            let mut spec = open(&args, "cli")?;
+            call(
+                &mut spec,
+                "add_note",
+                arguments(vec![
+                    ("id", Some(json!(id))),
+                    ("text", Some(json!(text))),
+                    ("date", s(date.clone())),
+                ]),
+            )
         }
         Command::Milestone(command) => {
             let mut spec = open(&args, "cli")?;
@@ -846,50 +882,43 @@ fn run(args: Args) -> Result<ExitCode> {
                 }
             }
         }
-        Command::Doc(command) => {
+        Command::Document(command) => {
             let mut spec = open(&args, "cli")?;
             match command {
-                DocCommand::List => call(&mut spec, "list_documents", json!({})),
-                DocCommand::Show { slug } => {
-                    let document = spec.document(slug)?;
-                    if json_out {
-                        print_json(&json!(document));
-                    } else {
-                        println!("# {}\n\n{}", document.title, document.body);
-                    }
-                    Ok(ExitCode::SUCCESS)
-                }
-                DocCommand::Set {
+                DocumentCommand::List => call(&mut spec, "list_documents", json!({})),
+                DocumentCommand::Set {
                     slug,
                     title,
                     body,
-                    file,
-                    order,
-                    unordered,
+                    body_file,
+                    position,
+                    no_position,
                     when,
+                    expect_version,
                 } => {
-                    let body = body_of(body.clone(), file.clone())?;
-                    let position = if *unordered {
+                    let body = body_of(body.clone(), body_file.clone())?;
+                    let position = if *no_position {
                         Some(Value::Null)
                     } else {
-                        order.map(|o| json!(o))
+                        position.map(|o| json!(o))
                     };
                     call(
                         &mut spec,
-                        "write_document",
+                        "set_document",
                         arguments(vec![
                             ("slug", Some(json!(slug))),
                             ("title", s(title.clone())),
                             ("body", s(body)),
                             ("position", position),
                             ("when", s(when.clone())),
+                            ("expect_version", expect_version.map(|v| json!(v))),
                         ]),
                     )
                 }
-                DocCommand::Rm { slug } => call(&mut spec, "delete_document", json!({"slug": slug})),
+                DocumentCommand::Remove { slug } => call(&mut spec, "remove_document", json!({"slug": slug})),
             }
         }
-        Command::Project { name, owner } => {
+        Command::Project(ProjectCommand::Set { name, owner }) => {
             let mut spec = open(&args, "cli")?;
             call(
                 &mut spec,
@@ -897,12 +926,12 @@ fn run(args: Args) -> Result<ExitCode> {
                 arguments(vec![("name", s(name.clone())), ("owner", s(owner.clone()))]),
             )
         }
-        Command::Log { key, limit } => {
+        Command::Log { key, kind } => {
             let mut spec = open(&args, "cli")?;
             call(
                 &mut spec,
-                "history",
-                arguments(vec![("key", s(key.clone())), ("limit", Some(json!(limit)))]),
+                "log",
+                arguments(vec![("key", s(key.clone())), ("kind", s(kind.clone()))]),
             )
         }
         Command::Revert { revision } => {
@@ -991,14 +1020,43 @@ fn run(args: Args) -> Result<ExitCode> {
                 ),
             }
         }
+        Command::Config(command) => config(&args, command, json_out),
         Command::Mcp {
+            allow_content,
+            allow_write,
             allow_accept,
             allow_push,
         } => {
             let spec = open(&args, "mcp")?;
+            // Co-grant (convention 8.3): a power is honoured only when the
+            // person also allowed it for this spec, outside the project.
+            // Otherwise refuse to start rather than drop it (8.5).
+            let granted: Vec<&str> = [
+                ("content", *allow_content),
+                ("write", *allow_write),
+                ("accept", *allow_accept),
+            ]
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(p, _)| *p)
+            .collect();
+            let missing = allow::missing(&spec.home.dir, &granted)?;
+            if !missing.is_empty() {
+                let flags: Vec<String> = missing.iter().map(|p| format!("--allow-{p}")).collect();
+                bail!(
+                    "{} granted at launch, but this spec does not allow {} for agents. Allow it with \
+                     `specpnt config set {} --allow {}` (you type the project's name), or start without it",
+                    flags.join(" "),
+                    missing.join(", "),
+                    spec.home.dir.display(),
+                    missing.join(",")
+                );
+            }
             let mut server = mcp::Server::new(
                 spec,
                 mcp::Powers {
+                    content: *allow_content,
+                    write: *allow_write,
                     accept: *allow_accept,
                     push: *allow_push,
                 },
@@ -1009,45 +1067,151 @@ fn run(args: Args) -> Result<ExitCode> {
     }
 }
 
+/// A spec named on the command line, or the one found from here.
+fn spec_dir(args: &Args, named: &Option<PathBuf>) -> Result<Home> {
+    let cwd = std::env::current_dir()?;
+    match named {
+        Some(path) if Home::at(path.join("spec")).exists() => Ok(Home::at(path.join("spec"))),
+        Some(path) => Home::find(Some(path), &cwd),
+        None => Home::find(args.spec.as_deref(), &cwd),
+    }
+}
+
+/// Per-user setup (convention 4). Allowing a power grants trust, so it
+/// asks for the project's name typed on a terminal, never `--yes` (8.7).
+fn config(args: &Args, command: &ConfigCommand, json_out: bool) -> Result<ExitCode> {
+    let show = |value: Value| {
+        if json_out {
+            print_json(&value);
+        } else if let Some(entries) = value["items"].as_array() {
+            if entries.is_empty() {
+                println!("no spec allows agent powers");
+            }
+            for e in entries {
+                println!(
+                    "{}  allow {}",
+                    str_of(e, "spec"),
+                    e["allow"].as_array().map_or(String::new(), |a| {
+                        a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")
+                    })
+                );
+            }
+        } else {
+            println!(
+                "{}  allow {}",
+                str_of(&value, "spec"),
+                Some(
+                    value["allow"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+                        .unwrap_or_default()
+                )
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| "nothing".into())
+            );
+        }
+    };
+    let entry = |e: &allow::Entry| json!({"spec": e.spec, "allow": e.allow});
+    match command {
+        ConfigCommand::Path => {
+            let dir = allow::dir().context("cannot find the per-user config folder")?;
+            if json_out {
+                print_json(&json!({"path": dir.display().to_string()}));
+            } else {
+                println!("{}", dir.display());
+            }
+        }
+        ConfigCommand::List => {
+            let entries = allow::load()?;
+            show(json!({"items": entries.iter().map(entry).collect::<Vec<_>>()}));
+        }
+        ConfigCommand::Show { spec } => {
+            let home = spec_dir(args, spec)?;
+            let entries = allow::load()?;
+            let found = allow::find(&entries, &home.dir).cloned().unwrap_or(allow::Entry {
+                spec: allow::key(&home.dir),
+                allow: Vec::new(),
+            });
+            show(entry(&found));
+        }
+        ConfigCommand::Set { spec, allow: powers } => {
+            let home = spec_dir(args, spec)?;
+            let name = Spec::open(home.clone(), "cli")?.project()?.name;
+            if !io::stdin().is_terminal() {
+                bail!("allowing agent powers is for the person to type: run `specpnt config set` in a terminal");
+            }
+            eprintln!(
+                "Agents started with --allow-{} on {} will be able to {}.",
+                powers.join(" --allow-"),
+                home.dir.display(),
+                powers
+                    .iter()
+                    .map(|p| match p.as_str() {
+                        "content" => "read the spec's text",
+                        "write" => "change and remove what exists",
+                        _ => "accept requirements and decisions",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            eprint!("Type the project's name ({name}) to allow it: ");
+            let mut typed = String::new();
+            io::stdin().read_line(&mut typed)?;
+            if typed.trim() != name {
+                bail!("not allowed: what was typed is not `{name}`");
+            }
+            show(entry(&allow::set(&home.dir, powers)?));
+        }
+        ConfigCommand::Remove { spec, yes } => {
+            let home = spec_dir(args, spec)?;
+            if !yes {
+                if !io::stdin().is_terminal() {
+                    bail!("say --yes, or run it in a terminal to be asked");
+                }
+                eprint!("Stop allowing agent powers on {}? [y/N] ", home.dir.display());
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                if !answer.trim().eq_ignore_ascii_case("y") {
+                    bail!("left as it was");
+                }
+            }
+            let removed = allow::remove(&home.dir)?;
+            if json_out {
+                print_json(&json!({"removed": removed}));
+            } else {
+                println!("{}", if removed { "removed" } else { "it allowed nothing" });
+            }
+        }
+        ConfigCommand::Check => {
+            let entries = allow::load()?;
+            let gone: Vec<&str> = entries
+                .iter()
+                .filter(|e| !Home::at(PathBuf::from(&e.spec)).exists())
+                .map(|e| e.spec.as_str())
+                .collect();
+            if json_out {
+                print_json(&json!({"errors": gone.len(), "missing": gone}));
+            } else if gone.is_empty() {
+                println!("every listed spec is there");
+            } else {
+                for g in &gone {
+                    println!("error    {g} is not a spec any more (`specpnt config remove {g}`)");
+                }
+            }
+            if !gone.is_empty() {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn view(args: &Args) -> Result<ExitCode> {
     if !io::stdout().is_terminal() {
         bail!("the viewer needs a terminal; see `specpnt --help` for the commands");
     }
     let mut spec = open(args, "tui")?;
     tui::run(&mut spec)?;
-    Ok(ExitCode::SUCCESS)
-}
-
-fn show(spec: &mut Spec, key: &str, json_out: bool) -> Result<ExitCode> {
-    let upper = key.trim().to_ascii_uppercase();
-    let (tool, args) = if model::split_requirement_id(&upper).is_ok() {
-        ("get_requirement", json!({"id": upper}))
-    } else if model::split_decision_id(&upper).is_ok() {
-        ("get_decision", json!({"id": upper}))
-    } else if model::check_milestone_id(&upper).is_ok() {
-        ("get_milestone", json!({"id": upper}))
-    } else if spec.area(&upper).is_ok() {
-        let requirements = tools::call(spec, "list_requirements", &json!({"area": upper}))?;
-        if json_out {
-            print_json(&json!({"area": spec.area(&upper)?, "requirements": requirements}));
-        } else {
-            let area = spec.area(&upper)?;
-            println!("{} — {}\n", area.code, area.title);
-            if !area.about.is_empty() {
-                println!("{}\n", area.about);
-            }
-            print_result("list_requirements", &requirements);
-        }
-        return Ok(ExitCode::SUCCESS);
-    } else {
-        ("read_document", json!({"slug": key}))
-    };
-    let result = tools::call(spec, tool, &args)?;
-    if json_out {
-        print_json(&result);
-    } else {
-        print_result(tool, &result);
-    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1119,13 +1283,38 @@ fn print_result(tool: &str, result: &Value) {
                 println!("no requirements match");
             }
         }
-        "add_requirement" | "update_requirement" => println!("{}", requirement_line(result)),
-        "set_status" => {
+        "add_requirement" | "edit_requirement" => println!("{}", requirement_line(result)),
+        "accept" | "build" | "propose" | "drop" => {
             for r in items {
-                println!("{}", requirement_line(r));
+                if r.get("statement").is_some() {
+                    println!("{}", requirement_line(r));
+                } else {
+                    println!(
+                        "{:<10} {:<9} {}",
+                        str_of(r, "id"),
+                        str_of(r, "status"),
+                        str_of(r, "title")
+                    );
+                }
             }
         }
-        "get_requirement" => {
+        "show" => match str_of(result, "kind") {
+            "requirement" => print_result("show_requirement", result),
+            "decision" => print_result("show_decision", result),
+            "milestone" => print_result("show_milestone", result),
+            "area" => {
+                println!("{} — {}\n", str_of(result, "code"), str_of(result, "title"));
+                if !str_of(result, "about").is_empty() {
+                    println!("{}\n", str_of(result, "about"));
+                }
+                for r in result["requirements"].as_array().unwrap_or(&empty) {
+                    println!("{}", requirement_line(r));
+                }
+            }
+            "document" => println!("# {}\n\n{}", str_of(result, "title"), str_of(result, "body")),
+            _ => print_json(result),
+        },
+        "show_requirement" => {
             let r: Option<model::Requirement> = serde_json::from_value(result.clone()).ok();
             if let Some(r) = r {
                 print!("{}", render::requirement_entry(&r));
@@ -1147,13 +1336,13 @@ fn print_result(tool: &str, result: &Value) {
                 );
             }
         }
-        "get_decision" | "add_decision" | "update_decision" | "set_decision_status" | "add_decision_note" => {
+        "show_decision" | "add_decision" | "edit_decision" | "add_note" => {
             println!("{} — {}", str_of(result, "id"), str_of(result, "title"));
             println!("{} · {}", str_of(result, "status"), str_of(result, "date"));
             if let Some(by) = result.get("superseded_by").and_then(Value::as_str) {
                 println!("superseded by {by}");
             }
-            if tool == "get_decision" && !str_of(result, "body").is_empty() {
+            if tool == "show_decision" && !str_of(result, "body").is_empty() {
                 println!("\n{}", str_of(result, "body"));
             }
             print_history(&result["history"]);
@@ -1172,7 +1361,7 @@ fn print_result(tool: &str, result: &Value) {
                 );
             }
         }
-        "get_milestone" => {
+        "show_milestone" => {
             println!(
                 "{} — {} ({})",
                 str_of(result, "id"),
@@ -1209,8 +1398,7 @@ fn print_result(tool: &str, result: &Value) {
                 println!("{order:>3}  {:<28} {}", str_of(d, "file"), str_of(d, "title"));
             }
         }
-        "read_document" => println!("# {}\n\n{}", str_of(result, "title"), str_of(result, "body")),
-        "history" => {
+        "log" => {
             for h in items {
                 println!(
                     "{}  {:<4} {:<7} {:<12} {}  ({})",
@@ -1237,8 +1425,8 @@ fn print_result(tool: &str, result: &Value) {
             }
         }
         "overview" => print_overview(result),
-        "write_document" => println!("{} ({})", path_of(str_of(result, "slug")), str_of(result, "title")),
-        "add_area" | "update_area" => println!("{} — {}", str_of(result, "code"), str_of(result, "title")),
+        "set_document" => println!("{} ({})", path_of(str_of(result, "slug")), str_of(result, "title")),
+        "add_area" | "edit_area" => println!("{} — {}", str_of(result, "code"), str_of(result, "title")),
         "set_milestone" => println!(
             "{} — {} ({})",
             str_of(result, "id"),
@@ -1283,7 +1471,7 @@ fn print_result(tool: &str, result: &Value) {
                 println!("pushed");
             }
         }
-        "delete_document" | "set_project" => {}
+        "remove_document" | "set_project" => {}
         _ => print_json(result),
     }
 }

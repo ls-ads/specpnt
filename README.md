@@ -12,7 +12,7 @@ A spec written as Markdown by hand, partly by agents, drifts. IDs get renumbered
 
 - **Requirement IDs are permanent.** `AREA-NNN`, given out by specpnt and never reused, even after an undo.
 - **Statuses mean one thing.** proposed → accepted → built, or dropped with a reason. Built cites what proves it.
-- **The owner decides.** An agent proposes. Accepting a requirement or decision, or marking something as the owner's own words, is refused over MCP unless you started the server with `--allow-accept`.
+- **The owner decides.** An agent proposes. Over MCP it gets nothing beyond ids, statuses and counts, and adding proposals, unless you grant more: reading the spec's text, changing what exists, accepting and pushing are each a power you give when starting the server and, except push, also allow for that spec in your own config.
 - **Decisions are append-only.** An accepted decision is never edited: a newer one supersedes it.
 - **Everything is versioned.** Every change records who made it (cli, mcp or tui), why, and what it was before. `specpnt log` shows it and `specpnt revert` undoes it.
 
@@ -51,7 +51,7 @@ specpnt milestone set M0 --title "First release" --status current
 specpnt req add SAFE "Nothing is deleted beyond recovery." --milestone M0 --why "..." --said
 specpnt accept SAFE-001 -m "Agreed in review"
 specpnt dec add "Use SQLite" --body-file notes.md
-specpnt doc set vision --title Vision --file vision.md --order 1
+specpnt document set vision --title Vision --body-file vision.md --position 1
 
 specpnt                       # the viewer
 specpnt overview              # read order, counts, open decisions
@@ -64,7 +64,7 @@ specpnt sync --push           # commit now and push
 
 `init` in a project that already has a `spec/` repository keeps that repository and its remote, and leaves its files alone. Bring their content in with `specpnt apply`, then `specpnt render --take-over` to let specpnt write the files it also writes.
 
-`-m` on any change says why; it is kept with the revision and becomes the commit message. `--json` prints JSON. `specpnt settings --auto-commit off` stops the commit after each change; `specpnt sync` then commits.
+`-m` on any change says why; it is kept with the revision and becomes the commit message. `--json` prints the same JSON the MCP tool returns, and nothing else; lists come a page at a time (`--limit`, `--cursor`). `specpnt settings set --auto-commit off` stops the commit after each change; `specpnt sync` then commits.
 
 ## Many changes at once
 
@@ -74,11 +74,11 @@ specpnt sync --push           # commit now and push
 [
   {"op": "add_area", "code": "NAV", "title": "keyboard and navigation"},
   {"op": "add_requirement", "area": "NAV", "statement": "Every function is reachable from the keyboard.", "milestone": "M0"},
-  {"op": "set_status", "ids": ["SAFE-001", "SAFE-002"], "status": "built", "note": "tests/safety.rs"}
+  {"op": "build", "ids": ["SAFE-001", "SAFE-002"], "note": "tests/safety.rs"}
 ]
 ```
 
-The operations are the MCP tools. `specpnt tools` lists them with their arguments.
+The operations are the MCP tools, and each CLI command is one of them: `requirement edit` is `edit_requirement`, `show` is `show`. `specpnt tools` lists them with their arguments.
 
 ## The viewer
 
@@ -102,14 +102,19 @@ Colours follow the siblings: Catppuccin Mocha by default, any built-in theme or 
 ## For agents
 
 ```sh
-specpnt mcp                   # read, propose, record decisions, write documents
+specpnt mcp                   # ids, statuses and counts; propose requirements, decisions and notes
+specpnt mcp --allow-content   # + the spec's text
+specpnt mcp --allow-write     # + change or remove what exists, revert, apply
 specpnt mcp --allow-accept    # + accept, and mark the owner's own words
 specpnt mcp --allow-push      # + push the spec repository
-specpnt install mcp-claude-code
+specpnt config set spec --allow content,write   # the per-user half: you type the project's name
+specpnt install mcp-claude-code                 # prints both halves
 specpnt install claude-md     # a CLAUDE.md section telling agents to use specpnt
 ```
 
-The server finds the spec from the folder it is started in. Its instructions tell the agent to start with `overview` and to give every change a `message`.
+The server finds the spec from the folder it is started in. Its instructions tell the agent which powers it has, to start with `status` or `overview`, and to give every change a `message`.
+
+The CLI is you and is not gated. An agent that has a shell can run `specpnt` and read or change anything: these powers limit only the MCP server. Give an agent the server, not a shell, when the limits matter.
 
 ## Security and privacy
 

@@ -1,5 +1,10 @@
 //! How to point an agent harness at a spec: printed, for the person to run
 //! or paste. specpnt changes no harness's configuration itself.
+//!
+//! With powers, both halves are printed together (convention 4, MCP-005):
+//! the per-user allowance, which asks the person to type the project's
+//! name, and the launch flags. Content is granted by default, so an agent
+//! can read what it proposes against (D-009).
 
 use anyhow::{Result, bail};
 
@@ -7,17 +12,27 @@ pub const TARGETS: &[&str] = &["mcp-claude-code", "mcp-opencode", "claude-md"];
 
 pub fn snippet(target: &str) -> Result<String> {
     Ok(match target {
-        "mcp-claude-code" => "# Run in the project folder: the server finds spec/ from there.\n\
-claude mcp add --scope project specpnt -- specpnt mcp\n\
-# Let the agent accept what you agree to in chat as well:\n\
-# claude mcp add --scope project specpnt -- specpnt mcp --allow-accept\n"
+        "mcp-claude-code" => "# Run both in the project folder: the server finds spec/ from there.\n\
+# 1. Allow these powers for agents on this spec (you type the project's name):\n\
+specpnt config set spec --allow content,write\n\
+# 2. Register the server with the same powers:\n\
+claude mcp add --scope project specpnt -- specpnt mcp --allow-content --allow-write\n\
+#\n\
+# To let the agent accept what you agree to in chat as well, add accept to both:\n\
+#   specpnt config set spec --allow accept\n\
+#   ... specpnt mcp --allow-content --allow-write --allow-accept\n\
+# Without powers it sees ids, statuses and counts and may only propose:\n\
+#   claude mcp add --scope project specpnt -- specpnt mcp\n"
             .to_string(),
-        "mcp-opencode" => r#"// In opencode.json, beside the project's spec/ folder:
+        "mcp-opencode" => r#"# 1. Allow these powers for agents on this spec (you type the project's name):
+specpnt config set spec --allow content,write
+# 2. In opencode.json, beside the project's spec/ folder:
 {
   "mcp": {
-    "specpnt": { "type": "local", "command": ["specpnt", "mcp"], "enabled": true }
+    "specpnt": { "type": "local", "command": ["specpnt", "mcp", "--allow-content", "--allow-write"], "enabled": true }
   }
 }
+# Without powers, use ["specpnt", "mcp"]: the agent sees ids, statuses and counts and may only propose.
 "#
         .to_string(),
         "claude-md" => "## Before working

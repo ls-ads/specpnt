@@ -8,8 +8,10 @@
 //!   changes it by hand: every change goes through `spec`, like the others.
 //! - `mcp` — `specpnt mcp`, the face an agent harness talks to. Its powers
 //!   are fixed at launch.
-//! - `tools` — the operations both the MCP server and `specpnt apply` run,
-//!   by name, with JSON arguments.
+//! - `allow` — the per-user half of an agent's powers: which specs allow
+//!   them, outside any project.
+//! - `tools` — the one table of operations the CLI, the MCP server and
+//!   `apply` run, by name, with JSON arguments; which power each needs.
 //! - `spec` — every operation on the spec, validated and recorded with who
 //!   asked. All faces call it.
 //! - `store` — SQLite: the current items and every revision of them. The
@@ -27,6 +29,7 @@
 //! `spec`, and the database is changed only in a transaction that also
 //! records the revision.
 
+pub mod allow;
 pub mod check;
 pub mod folders;
 pub mod git;

@@ -344,18 +344,8 @@ fn handle(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
             KeyCode::Enter => {
                 app.mode = Mode::Normal;
                 match purpose {
-                    Purpose::Built(id) => act(
-                        app,
-                        spec,
-                        "set_status",
-                        json!({"ids": [id], "status": "built", "note": text}),
-                    ),
-                    Purpose::Drop(id) => act(
-                        app,
-                        spec,
-                        "set_status",
-                        json!({"ids": [id], "status": "dropped", "reason": text}),
-                    ),
+                    Purpose::Built(id) => act(app, spec, "build", json!({"ids": [id], "note": text})),
+                    Purpose::Drop(id) => act(app, spec, "drop", json!({"ids": [id], "reason": text})),
                     _ => {}
                 }
             }
@@ -374,7 +364,7 @@ fn handle(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
             if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                 match purpose {
                     Purpose::Revert(revision) => act(app, spec, "revert", json!({"revision": revision})),
-                    Purpose::DeleteDocument(slug) => act(app, spec, "delete_document", json!({"slug": slug})),
+                    Purpose::DeleteDocument(slug) => act(app, spec, "remove_document", json!({"slug": slug})),
                     _ => {}
                 }
             } else {
@@ -478,24 +468,19 @@ fn normal_key(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
         KeyCode::Char('A') => match app.view {
             0 => {
                 if let Some(id) = app.selected_requirement().map(|r| r.id.clone()) {
-                    act(app, spec, "set_status", json!({"ids": [id], "status": "accepted"}));
+                    act(app, spec, "accept", json!({"ids": [id]}));
                 }
             }
             1 => {
                 if let Some(id) = app.selected_decision().map(|d| d.id.clone()) {
-                    act(
-                        app,
-                        spec,
-                        "set_decision_status",
-                        json!({"id": id, "status": "accepted"}),
-                    );
+                    act(app, spec, "accept", json!({"ids": [id]}));
                 }
             }
             _ => {}
         },
         KeyCode::Char('P') if app.view == 0 => {
             if let Some(id) = app.selected_requirement().map(|r| r.id.clone()) {
-                act(app, spec, "set_status", json!({"ids": [id], "status": "proposed"}));
+                act(app, spec, "propose", json!({"ids": [id]}));
             }
         }
         KeyCode::Char('B') if app.view == 0 => {
@@ -519,7 +504,7 @@ fn normal_key(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
         KeyCode::Char('p') if app.view == 0 => {
             if let Some(r) = app.selected_requirement() {
                 let args = json!({"id": r.id, "priority": r.priority.next().name()});
-                act(app, spec, "update_requirement", args);
+                act(app, spec, "edit_requirement", args);
             }
         }
         KeyCode::Char('x') if app.view == 3 => {
@@ -727,7 +712,7 @@ fn run_edit(spec: &mut Spec, edit: &Edit) -> Result<Option<String>> {
             {
                 args.insert("said".into(), json!(said));
             }
-            ("update_requirement", args)
+            ("edit_requirement", args)
         }
         Edit::AddDecision => {
             let mut args = Map::new();
@@ -749,7 +734,7 @@ fn run_edit(spec: &mut Spec, edit: &Edit) -> Result<Option<String>> {
             args.insert("id".into(), json!(id));
             changed(&mut args, "title", &d.title, field(&f, "title"));
             changed(&mut args, "body", &d.body, section(&f, "body"));
-            ("update_decision", args)
+            ("edit_decision", args)
         }
         Edit::AddMilestone | Edit::Milestone(_) => {
             let id = match edit {
@@ -790,7 +775,7 @@ fn run_edit(spec: &mut Spec, edit: &Edit) -> Result<Option<String>> {
             if matches!(edit, Edit::Document(_)) {
                 args.insert("expect_version".into(), json!(spec.version(DOCUMENT, &slug)?));
             }
-            ("write_document", args)
+            ("set_document", args)
         }
     };
     let (_, outcome) = spec.change("", |spec| tools::call(spec, name, &Value::Object(args)))?;

@@ -32,14 +32,43 @@ const UNSUPPORTED_VERSION: i64 = -32022;
 
 const INSTRUCTIONS: &str = "specpnt holds this project's specification: requirements (AREA-NNN), decisions \
 (D-NNN) and open questions (Q-NNN), milestones (M0...) and documents, in a versioned database committed to the \
-spec's private git repository. Call `overview` first, then read the documents in its read order. Record \
-what you learn and decide here rather than in files: add requirements as proposed with the reason in `why`; \
-mark one built only once it is implemented and tested, citing the proof in `note`; record decisions with \
-add_decision. Accepting is the owner's call. Every write takes a `message` saying why. Never copy spec text \
-into the public repository; citing an ID is fine.";
+spec's private git repository. Call `status` or `overview` first, then `show` the documents in the read order. \
+Record what you learn and decide here rather than in files: add requirements as proposed with the reason in \
+`why`; mark one built only once it is implemented and tested, citing the proof in `note`; record decisions \
+with add_decision. Accepting is the owner's call. Every write takes a `message` saying why. Never copy spec \
+text into the public repository; citing an ID is fine.";
+
+/// What an agent may do here, said at connect (convention 7.3).
+fn instructions(powers: Powers) -> String {
+    let granted: Vec<&str> = [
+        ("content", powers.content),
+        ("write", powers.write),
+        ("accept", powers.accept),
+        ("push", powers.push),
+    ]
+    .iter()
+    .filter(|(_, on)| *on)
+    .map(|(name, _)| *name)
+    .collect();
+    format!(
+        "{INSTRUCTIONS}\n\nPowers: content (receive the spec's text: show, search, export, and text in every \
+         result), write (change or remove what exists, build, propose, drop, revert, apply), accept (the owner's \
+         decisions), push. Without them you see ids, statuses and counts, and may add proposed requirements, \
+         decisions and notes. Granted here: {}. Only the person grants more, when starting the server.",
+        if granted.is_empty() {
+            "none".to_string()
+        } else {
+            granted.join(", ")
+        }
+    )
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Powers {
+    /// Receive the spec's text.
+    pub content: bool,
+    /// Change or remove what exists, revert and apply.
+    pub write: bool,
     /// Accept requirements and decisions, mark what the owner said.
     pub accept: bool,
     /// Push the spec repository.
@@ -48,6 +77,7 @@ pub struct Powers {
 
 pub struct Server {
     spec: Spec,
+    powers: Powers,
 }
 
 impl Server {
@@ -55,7 +85,9 @@ impl Server {
         spec.actor = "mcp".into();
         spec.owner_powers = powers.accept;
         spec.push_power = powers.push;
-        Server { spec }
+        spec.content_power = powers.content;
+        spec.write_power = powers.write;
+        Server { spec, powers }
     }
 
     /// Every operation, always: the manifest does not change with the
@@ -116,7 +148,7 @@ impl Server {
                 let result = match method {
                     "server/discover" => Ok(json!({
                         "supportedVersions": MODERN_VERSIONS, "capabilities": capabilities(),
-                        "instructions": INSTRUCTIONS, "ttlMs": LIST_TTL_MS, "cacheScope": "public"})),
+                        "instructions": instructions(self.powers), "ttlMs": LIST_TTL_MS, "cacheScope": "public"})),
                     _ => self.common(method, &params),
                 };
                 match result {
@@ -143,7 +175,7 @@ impl Server {
                     success(
                         id,
                         json!({"protocolVersion": version, "capabilities": capabilities(),
-                               "serverInfo": server_info(), "instructions": INSTRUCTIONS}),
+                               "serverInfo": server_info(), "instructions": instructions(self.powers)}),
                     )
                 }
                 "ping" => success(id, json!({})),
@@ -256,26 +288,41 @@ mod tests {
     #[test]
     fn an_agent_proposes_and_the_owner_accepts() {
         let project = temp_project();
-        let mut server = Server::new(new_spec(&project), Powers::default());
-        assert!(!call(&mut server, "add_area", json!({"code": "SAFE", "title": "safety"})).1);
+        let mut spec = new_spec(&project);
+        spec.change("", |s| s.add_area("SAFE", "safety", "", None)).unwrap();
+        let mut server = Server::new(spec, Powers::default());
+        // Without powers: no changes to what exists, and no text back.
+        let (text, failed) = call(&mut server, "add_area", json!({"code": "NAV", "title": "keys"}));
+        assert!(failed && text.contains("--allow-write"), "{text}");
         let (text, failed) = call(
             &mut server,
             "add_requirement",
             json!({"area": "SAFE", "statement": "Keep it.", "message": "from the chat"}),
         );
         assert!(!failed, "{text}");
-        assert!(text.contains("SAFE-001"));
-        let (text, failed) = call(
-            &mut server,
-            "set_status",
-            json!({"ids": ["SAFE-001"], "status": "accepted"}),
-        );
+        assert!(text.contains("SAFE-001") && !text.contains("Keep it."), "{text}");
+        let (text, _) = call(&mut server, "list_requirements", json!({}));
+        assert!(text.contains("proposed") && !text.contains("Keep it."), "{text}");
+        let (text, failed) = call(&mut server, "show", json!({"key": "SAFE-001"}));
+        assert!(failed && text.contains("--allow-content"), "{text}");
+        let (text, failed) = call(&mut server, "accept", json!({"ids": ["SAFE-001"]}));
         assert!(failed && text.contains("--allow-accept"), "{text}");
         let (text, failed) = call(&mut server, "sync", json!({"push": true}));
         assert!(failed && text.contains("--allow-push"), "{text}");
-        // A person's files are theirs to replace.
-        let (text, failed) = call(&mut server, "render", json!({"take_over": true}));
+        // A person's files are theirs to replace, whatever was granted.
+        let mut writer = Server::new(
+            server.spec,
+            Powers {
+                content: true,
+                write: true,
+                ..Powers::default()
+            },
+        );
+        let (text, failed) = call(&mut writer, "render", json!({"take_over": true}));
         assert!(failed && text.contains("--take-over"), "{text}");
+        let (text, failed) = call(&mut writer, "show", json!({"key": "SAFE-001"}));
+        assert!(!failed && text.contains("Keep it."), "{text}");
+        let mut server = writer;
         // An unknown tool is a protocol error (convention 7.7).
         let reply = server
             .answer(&json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
@@ -296,17 +343,10 @@ mod tests {
             server.spec,
             Powers {
                 accept: true,
-                push: false,
+                ..Powers::default()
             },
         );
-        assert!(
-            !call(
-                &mut owner,
-                "set_status",
-                json!({"id": "SAFE-001", "status": "accepted"})
-            )
-            .1
-        );
+        assert!(!call(&mut owner, "accept", json!({"ids": "SAFE-001"})).1);
         std::fs::remove_dir_all(project).ok();
     }
 }

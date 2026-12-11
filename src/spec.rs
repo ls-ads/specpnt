@@ -202,6 +202,10 @@ pub struct Spec {
     pub owner_powers: bool,
     /// May push the spec repository. The CLI is the person and may.
     pub push_power: bool,
+    /// May receive the spec's text (convention 8.2).
+    pub content_power: bool,
+    /// May change or remove what exists, revert and apply (D-009).
+    pub write_power: bool,
     batch: String,
     message: String,
     changes: Vec<String>,
@@ -224,6 +228,8 @@ impl Spec {
             store,
             owner_powers: actor != "mcp",
             push_power: actor != "mcp",
+            content_power: actor != "mcp",
+            write_power: actor != "mcp",
             actor: actor.to_string(),
             batch: String::new(),
             message: String::new(),
