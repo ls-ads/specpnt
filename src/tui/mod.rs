@@ -37,7 +37,7 @@ const VIEWS: [&str; 6] = ["Requirements", "Decisions", "Roadmap", "Documents", "
 const AREAS_VIEW: usize = 4;
 const HISTORY_VIEW: usize = 5;
 const STATUS_FILTERS: [&str; 6] = ["all", "open", "proposed", "accepted", "built", "dropped"];
-const DECISION_FILTERS: [&str; 5] = ["all", "open", "proposed", "accepted", "superseded"];
+const DECISION_FILTERS: [&str; 6] = ["all", "open", "proposed", "accepted", "superseded", "answered"];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Purpose {
@@ -807,9 +807,14 @@ fn run_edit(spec: &mut Spec, edit: &Edit, message: &str) -> Result<Option<String
                         .map(|m| m.id.clone())
                         .unwrap_or_default(),
                 ),
+                ("placement", String::new()),
                 ("said", "no".into()),
             ],
-            vec![("why", String::new()), ("note", String::new())],
+            vec![
+                ("why", String::new()),
+                ("detail", String::new()),
+                ("note", String::new()),
+            ],
         ),
         Edit::Requirement(id) => {
             let r = snapshot.requirement(id).ok_or_else(|| anyhow!("{id} is gone"))?;
@@ -819,9 +824,16 @@ fn run_edit(spec: &mut Spec, edit: &Edit, message: &str) -> Result<Option<String
                     ("statement", r.statement.clone()),
                     ("priority", r.priority.name().into()),
                     ("milestone", r.milestone.clone()),
+                    ("placement", r.placement.clone()),
                     ("said", yes_no(r.said)),
+                    ("paraphrased", yes_no(r.paraphrased)),
                 ],
-                vec![("why", r.why.clone()), ("note", r.note.clone())],
+                vec![
+                    ("why", r.why.clone()),
+                    ("detail", r.detail.clone()),
+                    ("words", r.words.clone()),
+                    ("note", r.note.clone()),
+                ],
             )
         }
         Edit::AddDecision => (
@@ -934,12 +946,12 @@ fn run_edit(spec: &mut Spec, edit: &Edit, message: &str) -> Result<Option<String
     let (name, args): (&str, Map<String, Value>) = match edit {
         Edit::AddRequirement(_) => {
             let mut args = Map::new();
-            for key in ["area", "statement", "priority", "milestone"] {
+            for key in ["area", "statement", "priority", "milestone", "placement"] {
                 if let Some(v) = field(&f, key).filter(|v| !v.is_empty()) {
                     args.insert(key.into(), json!(v));
                 }
             }
-            for key in ["why", "note"] {
+            for key in ["why", "detail", "note"] {
                 if let Some(v) = section(&f, key).filter(|v| !v.is_empty()) {
                     args.insert(key.into(), json!(v));
                 }
@@ -959,10 +971,18 @@ fn run_edit(spec: &mut Spec, edit: &Edit, message: &str) -> Result<Option<String
             changed(&mut args, "milestone", &r.milestone, field(&f, "milestone"));
             changed(&mut args, "why", &r.why, section(&f, "why"));
             changed(&mut args, "note", &r.note, section(&f, "note"));
+            changed(&mut args, "placement", &r.placement, field(&f, "placement"));
+            changed(&mut args, "detail", &r.detail, section(&f, "detail"));
+            changed(&mut args, "words", &r.words, section(&f, "words"));
             if let Some(said) = flag("said")
                 && said != r.said
             {
                 args.insert("said".into(), json!(said));
+            }
+            if let Some(paraphrased) = flag("paraphrased")
+                && paraphrased != r.paraphrased
+            {
+                args.insert("paraphrased".into(), json!(paraphrased));
             }
             ("edit_requirement", args)
         }
@@ -1083,6 +1103,7 @@ fn decision_color(theme: &Theme, status: DecisionStatus) -> Color {
         DecisionStatus::Proposed => theme.peach,
         DecisionStatus::Accepted => theme.green,
         DecisionStatus::Superseded => theme.overlay,
+        DecisionStatus::Answered => theme.teal,
     }
 }
 
@@ -1452,6 +1473,23 @@ fn detail_lines<'a>(app: &App, theme: &Theme) -> Vec<Line<'a>> {
                 ),
                 label(theme, "created", r.created.clone()),
             ];
+            if !r.placement.is_empty() {
+                lines.push(label(theme, "placed", r.placement.clone()));
+            }
+            if !r.dropped.is_empty() {
+                lines.push(label(theme, "dropped", r.dropped.clone()));
+            }
+            if !r.detail.is_empty() {
+                lines.extend(paragraph_lines(theme, "Detail", &r.detail));
+            }
+            if !r.words.is_empty() {
+                let heading = if r.paraphrased {
+                    "In the owner's words (paraphrased)"
+                } else {
+                    "In the owner's words"
+                };
+                lines.extend(paragraph_lines(theme, heading, &r.words));
+            }
             if !r.why.is_empty() {
                 lines.extend(paragraph_lines(theme, "Why", &r.why));
             }
@@ -1483,6 +1521,13 @@ fn detail_lines<'a>(app: &App, theme: &Theme) -> Vec<Line<'a>> {
             }
             if !d.superseded_by.is_empty() {
                 lines.push(label(theme, "replaced", d.superseded_by.clone()));
+            }
+            if !d.answered_by.is_empty() {
+                lines.push(label(theme, "answered", d.answered_by.clone()));
+            }
+            for link in &d.links {
+                let kind = LINK_KINDS.iter().find(|k| **k == link.kind).copied().unwrap_or("link");
+                lines.push(label(theme, kind, link.to.clone()));
             }
             lines.push(Line::raw(""));
             lines.extend(

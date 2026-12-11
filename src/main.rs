@@ -119,6 +119,14 @@ enum Command {
         #[arg(long, required = true)]
         reason: String,
     },
+    /// Mark an open question answered by the decision that answered it.
+    Answer {
+        /// The question, such as Q-003.
+        id: String,
+        /// The decision that answered it, such as D-007.
+        #[arg(long, required = true)]
+        by: String,
+    },
     /// Requirement areas.
     #[command(subcommand)]
     Area(AreaCommand),
@@ -267,6 +275,24 @@ enum RequirementCommand {
         note: Option<String>,
         #[arg(long)]
         reason: Option<String>,
+        /// Part of the requirement beyond its one line, such as criteria.
+        #[arg(long)]
+        detail: Option<String>,
+        /// The owner's own words, apart from the statement.
+        #[arg(long)]
+        words: Option<String>,
+        /// The owner's words are a paraphrase.
+        #[arg(long)]
+        paraphrased: bool,
+        /// A place outside the milestones: "always", "per target", a phase.
+        #[arg(long, conflicts_with = "milestone")]
+        placement: Option<String>,
+        /// The day it was first written down (YYYY-MM-DD).
+        #[arg(long)]
+        created: Option<String>,
+        /// The day it was dropped, for --status dropped (YYYY-MM-DD).
+        #[arg(long)]
+        dropped: Option<String>,
         /// Keep this ID instead of taking the next one.
         #[arg(long)]
         id: Option<String>,
@@ -290,6 +316,20 @@ enum RequirementCommand {
         /// Not the owner's own words.
         #[arg(long)]
         no_said: bool,
+        #[arg(long)]
+        detail: Option<String>,
+        /// The owner's own words (owner only); "" removes them.
+        #[arg(long)]
+        words: Option<String>,
+        /// The owner's words are a paraphrase.
+        #[arg(long, conflicts_with = "verbatim")]
+        paraphrased: bool,
+        /// The owner's words are verbatim.
+        #[arg(long)]
+        verbatim: bool,
+        /// A place outside the milestones; "" takes it out.
+        #[arg(long)]
+        placement: Option<String>,
         /// Refuse if someone changed it since this version.
         #[arg(long)]
         expect_version: Option<i64>,
@@ -341,6 +381,10 @@ enum DecisionCommand {
         status: Option<String>,
         #[arg(long, num_args = 1..)]
         supersedes: Vec<String>,
+        /// KIND:ID, such as amends:D-003 (amends, extends, resolves,
+        /// satisfies, partly-supersedes). Repeat for more.
+        #[arg(long = "links", alias = "link")]
+        links: Vec<String>,
         #[arg(long)]
         date: Option<String>,
         #[arg(long)]
@@ -358,6 +402,12 @@ enum DecisionCommand {
         /// open or proposed. Accepting is `specpnt accept`.
         #[arg(long, value_parser = ["open", "proposed"])]
         status: Option<String>,
+        /// Replace its links: KIND:ID, repeated.
+        #[arg(long = "links", alias = "link")]
+        links: Vec<String>,
+        /// Remove all its links.
+        #[arg(long, conflicts_with = "links")]
+        no_links: bool,
         /// Refuse if someone changed it since this version.
         #[arg(long)]
         expect_version: Option<i64>,
@@ -448,6 +498,13 @@ enum DocumentCommand {
         /// When to read it: "before any TUI work".
         #[arg(long)]
         when: Option<String>,
+        /// Text after what specpnt writes in a built-in document, such as
+        /// the roadmap's closing sections.
+        #[arg(long)]
+        after: Option<String>,
+        /// Read that text from a file (`-` for stdin).
+        #[arg(long, conflicts_with = "after")]
+        after_file: Option<PathBuf>,
         /// Refuse if someone changed it since this version.
         #[arg(long)]
         expect_version: Option<i64>,
@@ -687,6 +744,12 @@ fn run(args: Args) -> Result<ExitCode> {
                     said,
                     note,
                     reason,
+                    detail,
+                    words,
+                    paraphrased,
+                    placement,
+                    created,
+                    dropped,
                     id,
                 } => call(
                     &mut spec,
@@ -701,6 +764,12 @@ fn run(args: Args) -> Result<ExitCode> {
                         ("said", said.then_some(json!(true))),
                         ("note", s(note.clone())),
                         ("reason", s(reason.clone())),
+                        ("detail", s(detail.clone())),
+                        ("words", s(words.clone())),
+                        ("paraphrased", paraphrased.then_some(json!(true))),
+                        ("placement", s(placement.clone())),
+                        ("created", s(created.clone())),
+                        ("dropped", s(dropped.clone())),
                         ("id", s(id.clone())),
                     ]),
                 ),
@@ -713,6 +782,11 @@ fn run(args: Args) -> Result<ExitCode> {
                     note,
                     said,
                     no_said,
+                    detail,
+                    words,
+                    paraphrased,
+                    verbatim,
+                    placement,
                     expect_version,
                 } => call(
                     &mut spec,
@@ -725,6 +799,13 @@ fn run(args: Args) -> Result<ExitCode> {
                         ("milestone", s(milestone.clone())),
                         ("note", s(note.clone())),
                         ("said", (*said || *no_said).then_some(json!(*said))),
+                        ("detail", s(detail.clone())),
+                        ("words", s(words.clone())),
+                        (
+                            "paraphrased",
+                            (*paraphrased || *verbatim).then_some(json!(*paraphrased)),
+                        ),
+                        ("placement", s(placement.clone())),
                         ("expect_version", expect_version.map(|v| json!(v))),
                     ]),
                 ),
@@ -749,6 +830,10 @@ fn run(args: Args) -> Result<ExitCode> {
         Command::Drop { ids, reason } => {
             let mut spec = open(&args, "cli")?;
             call(&mut spec, "drop", json!({"ids": ids, "reason": reason}))
+        }
+        Command::Answer { id, by } => {
+            let mut spec = open(&args, "cli")?;
+            call(&mut spec, "answer", json!({"id": id, "by": by}))
         }
         Command::Area(command) => {
             let mut spec = open(&args, "cli")?;
@@ -801,6 +886,7 @@ fn run(args: Args) -> Result<ExitCode> {
                     question,
                     status,
                     supersedes,
+                    links,
                     date,
                     id,
                 } => {
@@ -814,6 +900,7 @@ fn run(args: Args) -> Result<ExitCode> {
                             ("question", question.then_some(json!(true))),
                             ("status", s(status.clone())),
                             ("supersedes", (!supersedes.is_empty()).then(|| json!(supersedes))),
+                            ("links", (!links.is_empty()).then(|| json!(links))),
                             ("date", s(date.clone())),
                             ("id", s(id.clone())),
                         ]),
@@ -825,6 +912,8 @@ fn run(args: Args) -> Result<ExitCode> {
                     body,
                     body_file,
                     status,
+                    links,
+                    no_links,
                     expect_version,
                     force,
                 } => {
@@ -837,6 +926,7 @@ fn run(args: Args) -> Result<ExitCode> {
                             ("title", s(title.clone())),
                             ("body", s(body)),
                             ("status", s(status.clone())),
+                            ("links", (!links.is_empty() || *no_links).then(|| json!(links))),
                             ("expect_version", expect_version.map(|v| json!(v))),
                             ("force", force.then_some(json!(true))),
                         ]),
@@ -899,9 +989,12 @@ fn run(args: Args) -> Result<ExitCode> {
                     position,
                     no_position,
                     when,
+                    after,
+                    after_file,
                     expect_version,
                 } => {
                     let body = body_of(body.clone(), body_file.clone())?;
+                    let after = body_of(after.clone(), after_file.clone())?;
                     let position = if *no_position {
                         Some(Value::Null)
                     } else {
@@ -916,6 +1009,7 @@ fn run(args: Args) -> Result<ExitCode> {
                             ("body", s(body)),
                             ("position", position),
                             ("when", s(when.clone())),
+                            ("after", s(after)),
                             ("expect_version", expect_version.map(|v| json!(v))),
                         ]),
                     )

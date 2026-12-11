@@ -115,15 +115,28 @@ hand.
 its reason.
 - Status runs proposed → accepted ({owner} agreed) → built (implemented and tested; the note cites what \
 proves it), or dropped with a reason.
-- Priority is must, should or could within the milestone named. Several milestones may be current at once.
+- Priority is must, should or could within the milestone named, or unstated when nobody said. Several \
+milestones may be current at once. A requirement outside the milestones names its place instead: a standing \
+slot such as always, or a phase.
 - What proves a milestone built goes in a document under `built/` (such as `built/m0`), cited in the \
 milestone's evidence and in its requirements' notes.
-- A requirement is one testable sentence, with a Why where useful. **[said]** marks {owner}'s own words.
+- A requirement is one testable sentence, with a Why where useful and any criteria in its detail. **[said]** \
+marks {owner}'s own words; their exact words, or a marked paraphrase, are kept apart from the statement.
 - Anything inferred rather than heard from {owner} stays proposed until {owner} accepts it.
 - Decisions are `D-NNN` and open questions `Q-NNN`. An accepted decision is never edited: a newer one \
-supersedes it. A later remark on any decision is a dated note added to it.
+supersedes it. A later remark on any decision is a dated note added to it. An answered question names the \
+decision that answered it, and a decision may link to others: amends, extends, resolves, satisfies, partly \
+supersedes.
 - `specpnt overview`, `specpnt req list --open`, `specpnt show ID` and `specpnt log` answer most questions."
     )
+}
+
+/// A built-in document's text after what specpnt writes. (CORE-013)
+fn closing(document: Option<&Document>) -> String {
+    match document.map(|d| d.after.trim()).filter(|a| !a.is_empty()) {
+        Some(after) => format!("\n{after}\n"),
+        None => String::new(),
+    }
 }
 
 fn heading(document: Option<&Document>, fallback: &str) -> String {
@@ -149,7 +162,8 @@ pub fn files(s: &Snapshot) -> BTreeMap<String, String> {
     }
     for document in &s.documents {
         if !BUILT_IN_DOCUMENTS.contains(&document.slug.as_str()) {
-            files.insert(path_of(&document.slug), heading(Some(document), &document.title));
+            let text = heading(Some(document), &document.title) + &closing(Some(document));
+            files.insert(path_of(&document.slug), text);
         }
     }
     files
@@ -185,14 +199,21 @@ fn readme(s: &Snapshot) -> String {
         }
     }
     let _ = write!(text, "\n## How this spec is kept\n\n{}\n", conventions(&s.project));
+    text.push_str(&closing(s.document(README)));
     text
 }
 
 fn tag(r: &Requirement) -> String {
-    if r.milestone.is_empty() {
-        format!("*({}, {})*", r.status.name(), r.priority.name())
+    let priority = match r.priority {
+        Priority::Unstated => "priority unstated",
+        p => p.name(),
+    };
+    if !r.milestone.is_empty() {
+        format!("*({}, {priority}@{})*", r.status.name(), r.milestone)
+    } else if !r.placement.is_empty() {
+        format!("*({}, {priority}, {})*", r.status.name(), r.placement)
     } else {
-        format!("*({}, {}@{})*", r.status.name(), r.priority.name(), r.milestone)
+        format!("*({}, {priority})*", r.status.name())
     }
 }
 
@@ -213,6 +234,25 @@ fn indented(label: &str, text: &str) -> String {
 pub fn requirement_entry(r: &Requirement) -> String {
     let said = if r.said { " **[said]**" } else { "" };
     let mut text = format!("- `{}` — {}{said} {}\n", r.id, r.statement, tag(r));
+    if !r.detail.is_empty() {
+        text.push('\n');
+        for line in r.detail.lines() {
+            if line.trim().is_empty() {
+                text.push('\n');
+            } else {
+                let _ = writeln!(text, "  {line}");
+            }
+        }
+        text.push('\n');
+    }
+    if !r.words.is_empty() {
+        let label = if r.paraphrased {
+            "In the owner's words (paraphrased)"
+        } else {
+            "In the owner's words"
+        };
+        text.push_str(&indented(label, &r.words));
+    }
     if !r.why.is_empty() {
         text.push_str(&indented("Why", &r.why));
     }
@@ -220,7 +260,12 @@ pub fn requirement_entry(r: &Requirement) -> String {
         text.push_str(&indented("Note", &r.note));
     }
     if !r.reason.is_empty() {
-        text.push_str(&indented("Dropped", &r.reason));
+        let label = if r.dropped.is_empty() {
+            "Dropped".to_string()
+        } else {
+            format!("Dropped {}", r.dropped)
+        };
+        text.push_str(&indented(&label, &r.reason));
     }
     text
 }
@@ -262,6 +307,7 @@ dropped one, the reason. See the spec's [README](../README.md) for the conventio
             );
         }
     }
+    text.push_str(&closing(s.document(REQUIREMENTS)));
     text
 }
 
@@ -282,6 +328,12 @@ fn decisions(s: &Snapshot) -> String {
         if !d.superseded_by.is_empty() {
             let _ = write!(text, " · superseded by {}", d.superseded_by);
         }
+        if !d.answered_by.is_empty() {
+            let _ = write!(text, " · answered by {}", d.answered_by);
+        }
+        for link in &d.links {
+            let _ = write!(text, " · {} {}", link.kind.replace('-', " "), link.to);
+        }
         text.push('\n');
         if !d.body.is_empty() {
             let _ = write!(text, "\n{}\n", d.body);
@@ -290,6 +342,7 @@ fn decisions(s: &Snapshot) -> String {
             let _ = write!(text, "\n**Note, {}:** {}\n", note.date, note.text);
         }
     }
+    text.push_str(&closing(s.document(DECISIONS)));
     text
 }
 
@@ -326,6 +379,28 @@ fn roadmap(s: &Snapshot) -> String {
             text.push('\n');
         }
     }
+    // Requirements placed outside the milestones, by place. (CORE-008)
+    let mut places: Vec<&str> = s
+        .requirements
+        .iter()
+        .filter(|r| r.milestone.is_empty() && !r.placement.is_empty())
+        .map(|r| r.placement.as_str())
+        .collect();
+    places.sort_unstable();
+    places.dedup();
+    if !places.is_empty() {
+        text.push_str("\n## Outside the milestones\n");
+        for place in places {
+            let ids: Vec<String> = s
+                .requirements
+                .iter()
+                .filter(|r| r.milestone.is_empty() && r.placement == place)
+                .map(|r| format!("`{}` ({})", r.id, r.status.name()))
+                .collect();
+            let _ = write!(text, "\n**{place}:** {}.\n", ids.join(", "));
+        }
+    }
+    text.push_str(&closing(s.document(ROADMAP)));
     text
 }
 
@@ -437,13 +512,16 @@ mod tests {
                     body: Some("Ours".into()),
                     position: Some(Some(1)),
                     when: None,
+                    after: None,
                 },
                 None,
             )
         })
         .unwrap();
         let safe = std::fs::read_to_string(spec_dir.join("requirements/safe.md")).unwrap();
-        assert!(safe.contains("- `SAFE-001` — Keep it. *(proposed, must)*\n  Why: Because.\n  Two lines.\n"));
+        assert!(
+            safe.contains("- `SAFE-001` — Keep it. *(proposed, priority unstated)*\n  Why: Because.\n  Two lines.\n")
+        );
         // vision.md was the person's own: left alone until taken over.
         assert_eq!(std::fs::read_to_string(spec_dir.join("vision.md")).unwrap(), "mine\n");
         let report = spec.render(true, false).unwrap();

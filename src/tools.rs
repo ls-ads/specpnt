@@ -45,7 +45,26 @@ fn ids() -> Value {
     json!({"type": ["array", "string"], "items": {"type": "string"}, "description": "One or more IDs."})
 }
 fn priority() -> Value {
-    json!({"enum": ["must", "should", "could"]})
+    json!({"enum": ["must", "should", "could", "unstated"]})
+}
+fn decision_status() -> Value {
+    json!({"enum": ["open", "proposed", "accepted", "superseded", "answered"]})
+}
+fn links() -> Value {
+    json!({"type": ["array", "string"], "items": {"type": "string"},
+           "description": "KIND:ID, such as amends:D-003; kinds: amends, extends, resolves, satisfies, partly-supersedes."})
+}
+fn detail() -> Value {
+    d("Part of the requirement beyond its one line, such as a list of criteria (Markdown).")
+}
+fn words() -> Value {
+    d("The owner's own words, apart from the statement (owner only).")
+}
+fn paraphrased() -> Value {
+    b("The owner's words are a paraphrase, not verbatim.")
+}
+fn placement() -> Value {
+    d("A named place outside the milestones instead of a milestone: a standing slot (always, per target) or a phase.")
 }
 
 pub const TOOLS: &[Tool] = &[
@@ -87,6 +106,9 @@ pub const TOOLS: &[Tool] = &[
                    "said": b("The owner said this in their own words (owner only)."),
                    "note": d("Where it stands: what proves it is built, a limit, a pointer."),
                    "reason": d("Why it is dropped (for status dropped)."),
+                   "detail": detail(), "words": words(), "paraphrased": paraphrased(), "placement": placement(),
+                   "created": d("YYYY-MM-DD it was first written down, when bringing a spec in; today when left out."),
+                   "dropped": d("YYYY-MM-DD it was dropped, for status dropped; today when left out."),
                    "id": d("Keep this ID, such as SAFE-012, when bringing a spec in."), "message": message()})
         },
         required: &["area", "statement"],
@@ -99,6 +121,7 @@ pub const TOOLS: &[Tool] = &[
         properties: || {
             json!({"id": s(), "statement": s(), "why": s(), "priority": priority(), "milestone": s(),
                    "note": s(), "said": b("Owner only when set to true."),
+                   "detail": detail(), "words": words(), "paraphrased": paraphrased(), "placement": placement(),
                    "expect_version": i("Refuse if someone changed it since this version."), "message": message()})
         },
         required: &["id"],
@@ -157,7 +180,7 @@ pub const TOOLS: &[Tool] = &[
         name: "list_decisions",
         description: "Decisions (D-) and open questions (Q-), oldest first.",
         write: false,
-        properties: || json!({"status": {"enum": ["open", "proposed", "accepted", "superseded"]}, "query": s()}),
+        properties: || json!({"status": decision_status(), "query": s()}),
         required: &[],
     },
     Tool {
@@ -168,8 +191,8 @@ pub const TOOLS: &[Tool] = &[
         properties: || {
             json!({"title": s(), "body": d("Markdown: the options, the reasons, the cost."),
                    "question": b("An open question (Q-NNN)."),
-                   "status": {"enum": ["open", "proposed", "accepted", "superseded"]},
-                   "supersedes": {"type": ["array", "string"], "items": s()},
+                   "status": decision_status(),
+                   "supersedes": {"type": ["array", "string"], "items": s()}, "links": links(),
                    "date": d("YYYY-MM-DD; today when left out."),
                    "id": d("Keep this ID when bringing a spec in."), "message": message()})
         },
@@ -181,10 +204,18 @@ pub const TOOLS: &[Tool] = &[
         write: true,
         properties: || {
             json!({"id": s(), "title": s(), "body": s(), "status": {"enum": ["open", "proposed"]},
+                   "links": links(),
                    "expect_version": i("Refuse if changed since."),
                    "force": b("Owner only: fix a typo in an accepted decision."), "message": message()})
         },
         required: &["id"],
+    },
+    Tool {
+        name: "answer",
+        description: "Mark an open question (Q-) answered by the decision (D-) that answered it.",
+        write: true,
+        properties: || json!({"id": s(), "by": d("The decision that answered it, such as D-007."), "message": message()}),
+        required: &["id", "by"],
     },
     Tool {
         name: "add_note",
@@ -227,6 +258,8 @@ pub const TOOLS: &[Tool] = &[
         properties: || {
             json!({"slug": s(), "title": s(), "body": d("Markdown, without the title heading."),
                    "position": {"type": ["integer", "null"]}, "when": d("When to read it."),
+                   "after": d("Markdown placed after what specpnt writes in a built-in document: closing \
+                              sections after the roadmap's milestones, or text after the README's read order."),
                    "expect_version": i("Refuse if someone changed it since this version."), "message": message()})
         },
         required: &["slug"],
@@ -361,7 +394,7 @@ pub fn power(name: &str) -> Option<&'static str> {
         "accept" => Some("accept"),
         "edit_requirement" | "build" | "propose" | "drop" | "add_area" | "edit_area" | "edit_decision"
         | "set_milestone" | "set_document" | "remove_document" | "set_project" | "revert" | "apply" | "render"
-        | "set_settings" => Some("write"),
+        | "set_settings" | "answer" => Some("write"),
         _ => None,
     }
 }
@@ -382,6 +415,10 @@ fn has(spec: &Spec, power: &str) -> bool {
 const TEXT: &[&str] = &[
     "title",
     "statement",
+    "detail",
+    "words",
+    "placement",
+    "after",
     "body",
     "why",
     "note",
@@ -483,6 +520,19 @@ fn list(args: &Value, key: &str) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// A decision's links, when given: `["amends:D-003", ...]`.
+fn links_of(args: &Value) -> Result<Option<Vec<Link>>> {
+    if args.get("links").is_none() {
+        return Ok(None);
+    }
+    Ok(Some(
+        list(args, "links")
+            .iter()
+            .map(|l| Link::parse(l))
+            .collect::<Result<_>>()?,
+    ))
 }
 
 fn with_version(spec: &Spec, kind: &str, key: &str, value: impl serde::Serialize) -> Result<Value> {
@@ -596,6 +646,12 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                 said: flag(a, "said").unwrap_or(false),
                 note: text(a, "note").unwrap_or_default(),
                 reason: text(a, "reason").unwrap_or_default(),
+                detail: text(a, "detail").unwrap_or_default(),
+                words: text(a, "words").unwrap_or_default(),
+                paraphrased: flag(a, "paraphrased").unwrap_or(false),
+                placement: text(a, "placement").unwrap_or_default(),
+                created: text(a, "created"),
+                dropped: text(a, "dropped"),
             })?;
             with_version(spec, REQUIREMENT, &r.id.clone(), r)?
         }
@@ -609,6 +665,10 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                     milestone: text(a, "milestone"),
                     note: text(a, "note"),
                     said: flag(a, "said"),
+                    detail: text(a, "detail"),
+                    words: text(a, "words"),
+                    paraphrased: flag(a, "paraphrased"),
+                    placement: text(a, "placement"),
                 },
                 int(a, "expect_version"),
             )?;
@@ -691,16 +751,19 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                 status: text(a, "status").map(|s| DecisionStatus::parse(&s)).transpose()?,
                 date: text(a, "date"),
                 supersedes: list(a, "supersedes"),
+                links: links_of(a)?.unwrap_or_default(),
             })?;
             with_version(spec, DECISION, &d.id.clone(), d)?
         }
         "edit_decision" => {
             let id = need(a, "id")?;
-            if text(a, "title").is_some() || text(a, "body").is_some() {
+            let links = links_of(a)?;
+            if text(a, "title").is_some() || text(a, "body").is_some() || links.is_some() {
                 spec.update_decision(
                     &id,
                     text(a, "title"),
                     text(a, "body"),
+                    links,
                     int(a, "expect_version"),
                     flag(a, "force").unwrap_or(false),
                 )?;
@@ -710,6 +773,7 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             }
             json!(spec.decision(&id)?)
         }
+        "answer" => json!(spec.answer_question(&need(a, "id")?, &need(a, "by")?)?),
         "add_note" => json!(spec.add_decision_note(&need(a, "id")?, &need(a, "text")?, text(a, "date"))?),
         "list_milestones" => {
             let s = spec.snapshot()?;
@@ -760,6 +824,7 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                     body: text(a, "body"),
                     position,
                     when: text(a, "when"),
+                    after: text(a, "after"),
                 },
                 int(a, "expect_version"),
             )?;

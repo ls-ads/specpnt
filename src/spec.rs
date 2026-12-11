@@ -121,6 +121,14 @@ pub struct NewRequirement {
     pub said: bool,
     pub note: String,
     pub reason: String,
+    pub detail: String,
+    pub words: String,
+    pub paraphrased: bool,
+    pub placement: String,
+    /// Keep the day it was first written down, when bringing a spec in.
+    pub created: Option<String>,
+    /// The day a requirement brought in as dropped was dropped.
+    pub dropped: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -131,6 +139,10 @@ pub struct RequirementEdit {
     pub milestone: Option<String>,
     pub note: Option<String>,
     pub said: Option<bool>,
+    pub detail: Option<String>,
+    pub words: Option<String>,
+    pub paraphrased: Option<bool>,
+    pub placement: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -142,6 +154,7 @@ pub struct NewDecision {
     pub status: Option<DecisionStatus>,
     pub date: Option<String>,
     pub supersedes: Vec<String>,
+    pub links: Vec<Link>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -161,6 +174,7 @@ pub struct DocumentEdit {
     /// `Some(None)` takes it out of the read order.
     pub position: Option<Option<i64>>,
     pub when: Option<String>,
+    pub after: Option<String>,
 }
 
 /// What a change did beyond the database.
@@ -343,6 +357,7 @@ impl Spec {
                             body: Some(body),
                             position: Some(position),
                             when: None,
+                            after: None,
                         },
                         None,
                     )?;
@@ -913,18 +928,44 @@ impl Spec {
         if new.said {
             self.owner_only("marking a requirement as said by the owner")?;
         }
+        if !new.words.trim().is_empty() {
+            self.owner_only("recording the owner's own words")?;
+        }
+        let date = |label: &str, value: &Option<String>| -> Result<Option<String>> {
+            match value.as_deref().map(str::trim) {
+                Some(d) if !time::is_date(d) => bail!("{label} `{d}` is not a date: YYYY-MM-DD"),
+                Some(d) => Ok(Some(d.to_string())),
+                None => Ok(None),
+            }
+        };
+        let created = date("created", &new.created)?.unwrap_or_else(time::today);
+        let dropped = match (status, date("dropped", &new.dropped)?) {
+            (Status::Dropped, given) => given.unwrap_or_else(time::today),
+            (_, Some(_)) => bail!("only a dropped requirement has a dropped date"),
+            _ => String::new(),
+        };
+        let milestone = self.check_milestone(&new.milestone)?;
+        let placement = one_line(&new.placement);
+        if !milestone.is_empty() && !placement.is_empty() {
+            bail!("a requirement sits in a milestone or in a placement outside them, not both");
+        }
         let requirement = Requirement {
             id: id.clone(),
             area,
             statement,
             why: new.why.trim().to_string(),
             status,
-            priority: new.priority.unwrap_or_default(),
-            milestone: self.check_milestone(&new.milestone)?,
+            priority: new.priority.unwrap_or(Priority::Unstated),
+            milestone,
             said: new.said,
             note: new.note.trim().to_string(),
             reason: new.reason.trim().to_string(),
-            created: time::today(),
+            created,
+            dropped,
+            detail: new.detail.trim().to_string(),
+            words: new.words.trim().to_string(),
+            paraphrased: new.paraphrased,
+            placement,
         };
         self.save(REQUIREMENT, &id, &requirement, format!("add {id}"))?;
         Ok(requirement)
@@ -960,11 +1001,33 @@ impl Spec {
             }
             r.said = said;
         }
+        if let Some(detail) = edit.detail {
+            r.detail = detail.trim().to_string();
+        }
+        if let Some(placement) = edit.placement {
+            r.placement = one_line(&placement);
+        }
+        if let Some(words) = edit.words {
+            r.words = words.trim().to_string();
+        }
+        if let Some(paraphrased) = edit.paraphrased {
+            r.paraphrased = paraphrased;
+        }
+        if r.words != before.words || r.paraphrased != before.paraphrased {
+            self.owner_only("recording the owner's own words")?;
+        }
+        if !r.milestone.is_empty() && !r.placement.is_empty() {
+            bail!("a requirement sits in a milestone or in a placement outside them, not both");
+        }
         if agreed
-            && (r.statement != before.statement || r.priority != before.priority || r.milestone != before.milestone)
+            && (r.statement != before.statement
+                || r.priority != before.priority
+                || r.milestone != before.milestone
+                || r.placement != before.placement
+                || r.detail != before.detail)
         {
             self.owner_only(&format!(
-                "changing what {} says, its priority or its milestone after it was {}",
+                "changing what {} says, its detail, priority or place after it was {}",
                 r.id,
                 r.status.name()
             ))?;
@@ -1002,6 +1065,9 @@ impl Spec {
         }
         if status != Status::Dropped {
             r.reason.clear();
+            r.dropped.clear();
+        } else if r.status != Status::Dropped {
+            r.dropped = time::today();
         }
         if let Some(reason) = reason {
             r.reason = reason.trim().to_string();
@@ -1074,6 +1140,8 @@ impl Spec {
             supersedes,
             superseded_by: String::new(),
             notes: Vec::new(),
+            answered_by: String::new(),
+            links: new.links,
         };
         self.save(DECISION, &id, &decision, format!("add {id}"))?;
         if status == DecisionStatus::Accepted {
@@ -1104,6 +1172,7 @@ impl Spec {
         id: &str,
         title: Option<String>,
         body: Option<String>,
+        links: Option<Vec<Link>>,
         expect: Option<i64>,
         force: bool,
     ) -> Result<Decision> {
@@ -1126,9 +1195,32 @@ impl Spec {
         if let Some(body) = body {
             d.body = body.trim().to_string();
         }
+        if let Some(links) = links {
+            d.links = links;
+        }
         let key = d.id.clone();
         self.save(DECISION, &key, &d, format!("edit {key}"))?;
         Ok(d)
+    }
+
+    /// Mark an open question answered by a decision. (CORE-010)
+    pub fn answer_question(&mut self, id: &str, by: &str) -> Result<Decision> {
+        let mut q = self.decision(id)?;
+        if !q.id.starts_with('Q') {
+            bail!("{} is a decision, not a question: only a Q- is answered", q.id);
+        }
+        if matches!(q.status, DecisionStatus::Superseded) {
+            bail!("{} is superseded", q.id);
+        }
+        let answer = self.decision(by)?;
+        if !answer.id.starts_with('D') {
+            bail!("a question is answered by a decision (D-), not {}", answer.id);
+        }
+        q.status = DecisionStatus::Answered;
+        q.answered_by = answer.id.clone();
+        let key = q.id.clone();
+        self.save(DECISION, &key, &q, format!("{key} answered by {}", answer.id))?;
+        Ok(q)
     }
 
     /// Add a dated note to a decision. Allowed whatever its status, since a
@@ -1155,6 +1247,9 @@ impl Spec {
             (from, to) if from == to => return Ok(d),
             (_, DecisionStatus::Superseded) => {
                 bail!("a decision is superseded by adding the one that replaces it, with supersedes")
+            }
+            (_, DecisionStatus::Answered) => {
+                bail!("a question is answered with `answer`, naming the decision that answered it")
             }
             (DecisionStatus::Accepted | DecisionStatus::Superseded, _) => {
                 bail!("{} is {}: add a new decision instead", d.id, d.status.name())
@@ -1228,6 +1323,15 @@ impl Spec {
     pub fn write_document(&mut self, slug: &str, edit: DocumentEdit, expect: Option<i64>) -> Result<Document> {
         let slug = slug.trim().trim_end_matches(".md").to_string();
         model::check_slug(&slug)?;
+        // No two files may differ only in case: on Windows and macOS they
+        // would be one file. (CORE-014, GIT-005)
+        let path = render::path_of(&slug);
+        for other in self.store.all_as::<Document>(DOCUMENT)? {
+            let other_path = render::path_of(&other.slug);
+            if other.slug != slug && other_path.eq_ignore_ascii_case(&path) {
+                bail!("`{slug}` would be written to {path}, which differs only in case from {other_path}");
+            }
+        }
         self.check_version(DOCUMENT, &slug, expect)?;
         let existing = self.store.get_as::<Document>(DOCUMENT, &slug)?.map(|(d, _)| d);
         let creating = existing.is_none();
@@ -1249,6 +1353,9 @@ impl Spec {
         }
         if let Some(when) = edit.when {
             d.when = one_line(&when);
+        }
+        if let Some(after) = edit.after {
+            d.after = after.trim().to_string();
         }
         if d.title.is_empty() {
             bail!("document `{slug}` needs a title");
@@ -1553,6 +1660,7 @@ pub mod tests {
             spec.change("", |s| s.update_decision(
                 &d1.id,
                 Some("Use Go".into()),
+                None,
                 None,
                 None,
                 false

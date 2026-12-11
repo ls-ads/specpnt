@@ -77,7 +77,7 @@ pub fn check(spec: &Spec) -> Result<Vec<Finding>> {
                 "built, but its note does not say what proves it (a test, a built/ record)".into(),
             ));
         }
-        if r.milestone.is_empty() && r.status != Status::Dropped {
+        if r.milestone.is_empty() && r.placement.is_empty() && r.status != Status::Dropped {
             found.push(finding("warning", &r.id, "has no milestone".into()));
         }
         let sentences = r
@@ -100,7 +100,40 @@ pub fn check(spec: &Spec) -> Result<Vec<Finding>> {
             found.push(finding("warning", &r.id, format!("says the same as {other}")));
         }
     }
+    // A milestone done while a must in it is not built. (CHECK-002)
+    for m in s.milestones.iter().filter(|m| m.status == MilestoneStatus::Done) {
+        let unbuilt: Vec<&str> = s
+            .requirements
+            .iter()
+            .filter(|r| r.milestone == m.id && r.priority == Priority::Must)
+            .filter(|r| matches!(r.status, Status::Proposed | Status::Accepted))
+            .map(|r| r.id.as_str())
+            .collect();
+        if !unbuilt.is_empty() {
+            found.push(finding(
+                "warning",
+                &m.id,
+                format!("is done, but these musts are not built: {}", unbuilt.join(", ")),
+            ));
+        }
+    }
     for d in &s.decisions {
+        for link in &d.links {
+            if !known.contains(link.to.as_str()) {
+                found.push(finding(
+                    "error",
+                    &d.id,
+                    format!("{} {}, which does not exist", link.kind.replace('-', " "), link.to),
+                ));
+            }
+        }
+        if d.status == DecisionStatus::Answered && s.decision(&d.answered_by).is_none() {
+            found.push(finding(
+                "error",
+                &d.id,
+                format!("answered by {}, which does not exist", d.answered_by),
+            ));
+        }
         if d.status == DecisionStatus::Superseded && d.superseded_by.is_empty() {
             found.push(finding("warning", &d.id, "superseded, but not by any decision".into()));
         }
@@ -216,6 +249,169 @@ mod tests {
         assert!(!messages.iter().any(|m| m.contains("UTF-8")));
         assert!(messages.iter().any(|m| m.contains("what proves it")));
         assert!(messages.iter().any(|m| m.contains("no milestone")));
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// What the sibling loads needed: placements, unstated priorities, the
+    /// owner's words, detail, kept dates, answered questions, typed links,
+    /// closing text and upper-case slugs; and the checks on them.
+    /// (CORE-008 to CORE-014, VER-004, SAFE-004, CHECK-002)
+    #[test]
+    fn what_the_loads_needed_is_kept_and_checked() {
+        use crate::spec::{DocumentEdit, MilestoneEdit, NewDecision};
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let run = |spec: &mut Spec, name: &str, args: serde_json::Value| crate::tools::run(spec, name, &args);
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.set_milestone(
+                "M0",
+                MilestoneEdit {
+                    title: Some("First".into()),
+                    status: Some(MilestoneStatus::Done),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        // CORE-008: a placement instead of a milestone; not both.
+        run(
+            &mut spec,
+            "add_requirement",
+            serde_json::json!({"area": "SAFE", "statement": "Always safe.", "placement": "always"}),
+        )
+        .unwrap();
+        assert!(
+            run(
+                &mut spec,
+                "add_requirement",
+                serde_json::json!({"area": "SAFE", "statement": "Both.", "placement": "always", "milestone": "M0"})
+            )
+            .is_err()
+        );
+        // CORE-009: no priority is unstated; CHECK-002: a done milestone with an unbuilt must.
+        run(
+            &mut spec,
+            "add_requirement",
+            serde_json::json!({"area": "SAFE", "statement": "Done first.", "milestone": "M0", "priority": "must",
+                               "detail": "- one\n- two", "words": "keep it safe", "paraphrased": true,
+                               "created": "2025-03-01"}),
+        )
+        .unwrap();
+        let r1 = spec.requirement("SAFE-001").unwrap();
+        assert_eq!(r1.priority, Priority::Unstated);
+        // VER-004: the created date is kept, and a drop is dated.
+        let r2 = spec.requirement("SAFE-002").unwrap();
+        assert_eq!((r2.created.as_str(), r2.paraphrased), ("2025-03-01", true));
+        run(
+            &mut spec,
+            "add_requirement",
+            serde_json::json!({"area": "SAFE", "statement": "Old.", "status": "dropped", "reason": "gone",
+                               "dropped": "2025-04-02", "placement": "later"}),
+        )
+        .unwrap();
+        assert_eq!(spec.requirement("SAFE-003").unwrap().dropped, "2025-04-02");
+        run(
+            &mut spec,
+            "drop",
+            serde_json::json!({"ids": "SAFE-001", "reason": "no"}),
+        )
+        .unwrap();
+        assert_eq!(spec.requirement("SAFE-001").unwrap().dropped, crate::time::today());
+        run(&mut spec, "propose", serde_json::json!({"ids": "SAFE-001"})).unwrap();
+        assert!(spec.requirement("SAFE-001").unwrap().dropped.is_empty());
+        // SAFE-004: the owner's words are the owner's to record.
+        spec.owner_powers = false;
+        assert!(
+            run(
+                &mut spec,
+                "edit_requirement",
+                serde_json::json!({"id": "SAFE-001", "words": "x"})
+            )
+            .is_err()
+        );
+        spec.owner_powers = true;
+        // CORE-010 and CORE-011: answered questions, typed links.
+        spec.change("", |s| {
+            s.add_decision(NewDecision {
+                question: true,
+                title: "Which?".into(),
+                ..Default::default()
+            })?;
+            s.add_decision(NewDecision {
+                title: "This.".into(),
+                links: vec![Link::parse("resolves:Q-001")?, Link::parse("amends:D-009")?],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert!(run(&mut spec, "answer", serde_json::json!({"id": "D-001", "by": "Q-001"})).is_err());
+        run(&mut spec, "answer", serde_json::json!({"id": "Q-001", "by": "D-001"})).unwrap();
+        let q = spec.decision("Q-001").unwrap();
+        assert_eq!((q.status, q.answered_by.as_str()), (DecisionStatus::Answered, "D-001"));
+        // CORE-013 and CORE-014: closing text; upper case kept, case clashes refused.
+        spec.change("", |s| {
+            s.write_document(
+                "roadmap",
+                DocumentEdit {
+                    after: Some("## Later\n\nUndecided.".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            s.write_document(
+                "trials/RESULT",
+                DocumentEdit {
+                    title: Some("Result".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+        })
+        .unwrap();
+        assert!(
+            spec.change("", |s| s.write_document(
+                "trials/result",
+                DocumentEdit {
+                    title: Some("Again".into()),
+                    ..Default::default()
+                },
+                None
+            ))
+            .is_err()
+        );
+        let dir = &spec.home.dir;
+        let roadmap = std::fs::read_to_string(dir.join("roadmap.md")).unwrap();
+        assert!(
+            roadmap.contains("**always:** `SAFE-001`") && roadmap.trim_end().ends_with("Undecided."),
+            "{roadmap}"
+        );
+        assert!(dir.join("trials/RESULT.md").exists());
+        let safe = std::fs::read_to_string(dir.join("requirements/safe.md")).unwrap();
+        assert!(safe.contains("*(proposed, priority unstated, always)*"), "{safe}");
+        assert!(
+            safe.contains("  - one\n  - two\n") && safe.contains("In the owner's words (paraphrased): keep it safe")
+        );
+        assert!(safe.contains("Dropped 2025-04-02: gone"));
+        let decisions = std::fs::read_to_string(dir.join("decisions.md")).unwrap();
+        assert!(decisions.contains("answered by D-001") && decisions.contains("amends D-009"));
+        let found: Vec<String> = check(&spec)
+            .unwrap()
+            .iter()
+            .map(|f| format!("{} {}", f.key, f.message))
+            .collect();
+        assert!(
+            found
+                .iter()
+                .any(|f| f == "M0 is done, but these musts are not built: SAFE-002"),
+            "{found:?}"
+        );
+        assert!(
+            found.iter().any(|f| f == "D-001 amends D-009, which does not exist"),
+            "{found:?}"
+        );
+        assert!(!found.iter().any(|f| f.contains("no milestone")), "{found:?}");
         std::fs::remove_dir_all(project).ok();
     }
 }
