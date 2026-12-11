@@ -18,8 +18,9 @@ specpnt config set spec --allow content,write\n\
 # 2. Register the server with the same powers:\n\
 claude mcp add --scope project specpnt -- specpnt mcp --allow-content --allow-write\n\
 #\n\
-# To let the agent accept what you agree to in chat as well, add accept to both:\n\
-#   specpnt config set spec --allow accept\n\
+# To let the agent accept what you agree to in chat as well, add accept to both\n\
+# (`--allow` is the whole list, so name every power):\n\
+#   specpnt config set spec --allow content,write,accept\n\
 #   ... specpnt mcp --allow-content --allow-write --allow-accept\n\
 # Without powers it sees ids, statuses and counts and may only propose:\n\
 #   claude mcp add --scope project specpnt -- specpnt mcp\n"
@@ -56,4 +57,17 @@ requirements.
         .to_string(),
         other => bail!("there is no install target `{other}`: {}", TARGETS.join(", ")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// `config set --allow` replaces the allowance (convention A3), so a
+    /// snippet that adds a power names the ones already given too.
+    #[test]
+    fn the_snippet_grants_whole_lists() {
+        let text = super::snippet("mcp-claude-code").unwrap();
+        for line in text.lines().filter(|l| l.contains("config set")) {
+            assert!(line.contains("content,write"), "{line}");
+        }
+    }
 }
