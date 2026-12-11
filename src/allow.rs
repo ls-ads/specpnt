@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 /// Powers that need the per-user half: every power (family choice C5).
 pub const POWERS: &[&str] = &["content", "write", "accept", "push"];
@@ -212,9 +212,9 @@ pub fn parse(text: &str) -> Result<Vec<Entry>> {
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if let Some(spec) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             entries.push(Entry {
-                spec: spec.trim().to_string(),
+                spec: section_target(section.trim()).map_err(|e| anyhow!("line {}: {e}", n + 1))?,
                 allow: Vec::new(),
             });
             continue;
@@ -238,6 +238,22 @@ pub fn parse(text: &str) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// A section is `[spec PATH]`, the family's `[kind target]` (convention
+/// A4). A kind is one lowercase word before a space; the older `[PATH]`,
+/// still read, never starts that way, since a path starts with `/`, a
+/// drive or a separator-bearing name. Another tool's kind is refused, not
+/// skipped (convention 7.5).
+fn section_target(section: &str) -> Result<String, String> {
+    match section.split_once(' ') {
+        Some(("spec", path)) if !path.trim().is_empty() => Ok(path.trim().to_string()),
+        Some((kind, _)) if !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_lowercase()) => Err(format!(
+            "`[{kind} ...]` is not a section specpnt reads; it reads `[spec FOLDER]`"
+        )),
+        _ if !section.is_empty() => Ok(section.to_string()),
+        _ => Err("an empty section; expected `[spec FOLDER]`".into()),
+    }
+}
+
 pub fn write(entries: &[Entry]) -> Result<()> {
     let path = path()?;
     fs::create_dir_all(path.parent().context("no folder")?)?;
@@ -246,7 +262,7 @@ pub fn write(entries: &[Entry]) -> Result<()> {
          # `specpnt config set` and `specpnt config remove`.\n",
     );
     for e in entries {
-        text.push_str(&format!("\n[{}]\nallow = {}\n", e.spec, e.allow.join(" ")));
+        text.push_str(&format!("\n[spec {}]\nallow = {}\n", e.spec, e.allow.join(" ")));
     }
     fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))
 }
@@ -332,6 +348,11 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].allow, vec!["content", "write"]);
         assert!(parse("[x]\nallow = everything\n").is_err());
+        // The family form, the older form, and another tool's kind.
+        let entries = parse("[spec C:/p/my spec]\nallow = content\n[/q/old]\nallow = write\n").unwrap();
+        assert_eq!(entries[0].spec, "C:/p/my spec");
+        assert_eq!(entries[1].spec, "/q/old");
+        assert!(parse("[folder /q/files]\nallow = content\n").is_err());
         assert!(parse("allow = content\n").is_err());
         assert!(parse("[x]\ncolour = red\n").is_err());
     }
