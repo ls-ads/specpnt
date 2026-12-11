@@ -230,7 +230,7 @@ impl Server {
                 }
                 let (text, failed) = match tools::run(&mut self.spec, name, &arguments) {
                     Ok(value) => (serde_json::to_string(&value).unwrap_or_default(), false),
-                    Err(error) => (format!("{error:#}"), true),
+                    Err(error) => (for_agent(&error), true),
                 };
                 Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
             }
@@ -257,6 +257,19 @@ fn failure(id: Value, code: i64, message: &str) -> Value {
 
 fn failure_with(id: Value, code: i64, message: &str, data: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": data}})
+}
+
+/// An error as an agent may see it: git's own words are left out, since
+/// they can carry the remote's address or the spec's folder (convention 5.2).
+fn for_agent(error: &anyhow::Error) -> String {
+    match error.chain().find_map(|e| e.downcast_ref::<crate::git::Failed>()) {
+        Some(failed) => format!(
+            "git could not {}. Its message is not passed on, as it can name the remote; the person sees it by \
+             running `specpnt sync` (with `--push` if pushing) at a terminal",
+            failed.what
+        ),
+        None => format!("{error:#}"),
+    }
 }
 
 #[cfg(test)]
@@ -316,6 +329,17 @@ mod tests {
         let mut spec = new_spec(&project);
         spec.change("", |s| s.add_area("SAFE", "safety", "", None)).unwrap();
         let mut server = Server::new(spec, Powers::default());
+        // git's own words, which can name the remote, are not passed on.
+        let failed: anyhow::Error = crate::git::Failed {
+            what: "push the spec".into(),
+            detail: "fatal: https://example.test/secret.git refused".into(),
+        }
+        .into();
+        let told = for_agent(&failed.context("sync"));
+        assert!(
+            told.contains("push the spec") && !told.contains("example.test"),
+            "{told}"
+        );
         // The client's name goes into the actor (convention 1.3).
         server.answer(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
             "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "Claude Code"}}}));

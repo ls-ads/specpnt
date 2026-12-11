@@ -81,6 +81,14 @@ mod os {
         if !output.status.success() {
             return Err("reg.exe found no AppData shell folder".into());
         }
+        // reg.exe writes in the console's code page, not UTF-8. Rather than
+        // guess it and perhaps resolve a different folder, a path with
+        // other than ASCII in it fails closed (convention A12).
+        if !output.stdout.is_ascii() {
+            return Err(
+                "reg.exe gave a path with characters other than ASCII, which specpnt cannot read surely".into(),
+            );
+        }
         let value = String::from_utf8_lossy(&output.stdout)
             .lines()
             .find_map(|line| line.trim().split_once("REG_SZ").map(|(_, v)| v.trim().to_string()))
@@ -88,7 +96,11 @@ mod os {
         if value.is_empty() || value.contains('%') {
             return Err(format!("the AppData shell folder is `{value}`, not an expanded path"));
         }
-        Ok(PathBuf::from(value))
+        let path = PathBuf::from(value);
+        if !path.is_dir() {
+            return Err(format!("the AppData shell folder `{}` does not exist", path.display()));
+        }
+        Ok(path)
     }
 }
 

@@ -617,9 +617,9 @@ impl Spec {
     }
 
     /// Under no power does an agent's work replace what the person wrote
-    /// or last edited (convention 9): over MCP, an item whose latest
-    /// revision is the person's is not edited, replaced, removed or
-    /// reverted. Status changes and notes are not replacements.
+    /// (convention 9). What matters is who wrote the text, not who last
+    /// touched the item: a status change or a note does not make an agent
+    /// the author, or an agent could change a status first and then edit.
     ///
     /// The person is the viewer (`tui`, which only runs on a terminal) and
     /// the CLI at a terminal (`cli:terminal`). A plain `cli` is from before
@@ -630,10 +630,41 @@ impl Spec {
         if !self.actor.starts_with("mcp") {
             return Ok(());
         }
-        let Some(last) = self.store.revisions(Some(kind), Some(key), 1)?.first().cloned() else {
-            return Ok(());
+        if let Some(author) = self.author_of(kind, key, None)?
+            && self.is_persons(&author, kind, key)?
+        {
+            bail!(
+                "{key} was written by the person, not an agent: an agent does not replace their work under any \
+                 power. Ask them to change it, or add a note or a proposed item instead"
+            );
+        }
+        Ok(())
+    }
+
+    /// The latest revision that changed an item's text, or, given a field,
+    /// that field. Status, the build note, the drop reason and date, the
+    /// answer link and appended notes are not the item's text.
+    fn author_of(&self, kind: &str, key: &str, field: Option<&str>) -> Result<Option<Revision>> {
+        const NOT_TEXT: &[&str] = &["status", "note", "reason", "dropped", "notes", "answered_by"];
+        let text = |value: &Value| match (field, value) {
+            (Some(field), value) => value.get(field).cloned().unwrap_or(Value::Null),
+            (None, Value::Object(map)) => Value::Object(
+                map.iter()
+                    .filter(|(k, _)| !NOT_TEXT.contains(&k.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
+            (None, value) => value.clone(),
         };
-        let persons = match last.actor.as_str() {
+        Ok(self
+            .store
+            .revisions(Some(kind), Some(key), u32::MAX)?
+            .into_iter()
+            .find(|r| text(&r.before) != text(&r.after)))
+    }
+
+    fn is_persons(&self, revision: &Revision, kind: &str, key: &str) -> Result<bool> {
+        Ok(match revision.actor.as_str() {
             "tui" | "cli:terminal" => true,
             "cli" => {
                 let status = self.store.get(kind, key)?.and_then(|(v, _)| v.get("status").cloned());
@@ -643,14 +674,21 @@ impl Spec {
                 )
             }
             _ => false,
+        })
+    }
+
+    /// Over MCP a field the person wrote is added to, never replaced or
+    /// cleared: the agent's text follows theirs on a new line.
+    fn add_to_persons(&self, kind: &str, key: &str, field: &str, current: &str, new: &str) -> Result<String> {
+        let persons = match self.author_of(kind, key, Some(field))? {
+            Some(author) => self.actor.starts_with("mcp") && self.is_persons(&author, kind, key)?,
+            None => false,
         };
-        if persons {
-            bail!(
-                "{key} was last written by the person, not an agent: an agent does not replace their work under \
-                 any power. Ask them to change it, or add a note or a proposed item instead"
-            );
-        }
-        Ok(())
+        Ok(if persons && !current.is_empty() && current != new {
+            format!("{current}\n{new}")
+        } else {
+            new.to_string()
+        })
     }
 
     fn owner_only(&self, what: &str) -> Result<()> {
@@ -658,9 +696,9 @@ impl Spec {
             Ok(())
         } else {
             bail!(
-                "{what} is the owner's call, and this MCP server was started without --allow-accept. Ask \
-                 them: they can do it at a terminal with `specpnt`, in the viewer, or by starting \
-                 `specpnt mcp --allow-accept`."
+                "{what} is the owner's call, and needs --allow-accept, which the person grants when starting \
+                 `specpnt mcp` and allows for this spec with `specpnt config set`. Ask them: they can also do it \
+                 at a terminal with `specpnt`, or in the viewer"
             )
         }
     }
@@ -1116,6 +1154,16 @@ impl Spec {
             Status::Proposed if r.status == Status::Dropped => {}
             _ => {}
         }
+        if status != Status::Dropped && r.status == Status::Dropped && !r.reason.is_empty() {
+            // The reason goes with the drop; an agent does not clear the
+            // person's (convention 9), so it does not undo their drop.
+            if let Some(author) = self.author_of(REQUIREMENT, &r.id, Some("reason"))?
+                && self.actor.starts_with("mcp")
+                && self.is_persons(&author, REQUIREMENT, &r.id)?
+            {
+                bail!("{} was dropped by the person: ask them before bringing it back", r.id);
+            }
+        }
         if status != Status::Dropped {
             r.reason.clear();
             r.dropped.clear();
@@ -1123,10 +1171,10 @@ impl Spec {
             r.dropped = time::today();
         }
         if let Some(reason) = reason {
-            r.reason = reason.trim().to_string();
+            r.reason = self.add_to_persons(REQUIREMENT, &r.id, "reason", &r.reason, reason.trim())?;
         }
         if let Some(note) = note {
-            r.note = note.trim().to_string();
+            r.note = self.add_to_persons(REQUIREMENT, &r.id, "note", &r.note, note.trim())?;
         }
         let from = r.status;
         r.status = status;
@@ -1437,6 +1485,14 @@ impl Spec {
     /// Put an item back as it was before `revision`, as a new revision.
     pub fn revert(&mut self, revision: &str) -> Result<Revision> {
         let r = self.store.revision(revision)?;
+        // Undoing the person's own change, of any field, replaces their
+        // work; undoing an agent's change to an item is checked like an edit.
+        if self.actor.starts_with("mcp") && self.is_persons(&r, &r.kind, &r.key)? {
+            bail!(
+                "revision {} is the person's: an agent does not undo their work under any power. Ask them",
+                r.id
+            );
+        }
         self.keep_persons_work(&r.kind, &r.key)?;
         let current = self.store.get(&r.kind, &r.key)?.map_or(Value::Null, |(v, _)| v);
         if current != r.after {
@@ -1754,7 +1810,7 @@ pub mod tests {
             ..Default::default()
         };
         let refused = spec.change("", |s| s.update_requirement("SAFE-001", edit("Mine now."), None));
-        assert!(format!("{:#}", refused.unwrap_err()).contains("last written by the person"));
+        assert!(format!("{:#}", refused.unwrap_err()).contains("written by the person"));
         assert!(
             spec.change("", |s| s.update_area("SAFE", Some("x".into()), None, None))
                 .is_err()
@@ -1772,6 +1828,47 @@ pub mod tests {
         .unwrap();
         spec.change("", |s| s.update_requirement("SAFE-005", edit("A better idea."), None))
             .unwrap();
+        // A status change or note first does not make the agent the author
+        // (audit 2): the edit and the revert are still refused.
+        spec.change("", |s| {
+            s.set_status("SAFE-001", Status::Proposed, Some("seen".into()), None)
+        })
+        .unwrap();
+        assert!(
+            spec.change("", |s| s.update_requirement("SAFE-001", edit("Mine now."), None))
+                .is_err()
+        );
+        let last = spec.history(None, Some("SAFE-001"), 1).unwrap()[0].id.clone();
+        assert!(spec.change("", |s| s.revert(&last)).is_err());
+        spec.change("", |s| {
+            s.set_status("SAFE-003", Status::Built, Some("done".into()), None)
+        })
+        .unwrap();
+        assert!(
+            !edit_one(&mut spec, "SAFE-003"),
+            "built after a legacy agreement is still guarded"
+        );
+        // The person's note is added to, not replaced; their drop is theirs.
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| {
+            s.set_status("SAFE-001", Status::Proposed, Some("Mine.".into()), None)
+        })
+        .unwrap();
+        spec.change("", |s| {
+            s.set_status("SAFE-005", Status::Dropped, None, Some("No.".into()))
+        })
+        .unwrap();
+        spec.actor = "mcp:test".into();
+        let r = spec
+            .change("", |s| {
+                s.set_status("SAFE-001", Status::Proposed, Some("Theirs.".into()), None)
+            })
+            .unwrap();
+        assert_eq!(r.0.note, "Mine.\nTheirs.");
+        assert!(
+            spec.change("", |s| s.set_status("SAFE-005", Status::Proposed, None, None))
+                .is_err()
+        );
         spec.change("", |s| {
             s.set_status("SAFE-001", Status::Dropped, None, Some("dup".into()))
         })

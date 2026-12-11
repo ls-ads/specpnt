@@ -21,15 +21,32 @@ fn git(dir: &Path) -> Command {
     command
 }
 
+/// git failed. Its own message can name the remote's address or the
+/// spec's folder, so the MCP server passes on only `what` (convention 5.2).
+#[derive(Debug)]
+pub struct Failed {
+    pub what: String,
+    pub(crate) detail: String,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git could not {}: {}", self.what, self.detail)
+    }
+}
+
+impl std::error::Error for Failed {}
+
 fn run(mut command: Command, what: &str) -> Result<Output> {
     let output = command
         .output()
         .with_context(|| format!("cannot run git to {what}: is git installed?"))?;
     if !output.status.success() {
-        bail!(
-            "git could not {what}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        return Err(Failed {
+            what: what.to_string(),
+            detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        }
+        .into());
     }
     Ok(output)
 }
