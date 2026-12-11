@@ -261,3 +261,106 @@ fn a_power_needs_both_the_launch_flag_and_the_per_user_allowance() {
         "{text}"
     );
 }
+
+/// The operation table, the MCP manifest and the CLI's `--help` agree
+/// (convention 1.5, CORE-017): every operation is one CLI command, named
+/// `noun verb` for `verb_noun`, whose help names each of its parameters,
+/// and every CLI command outside the human-only ones is an operation.
+#[test]
+fn the_table_the_manifest_and_the_help_agree() {
+    let root = Folder::new("agree");
+    let tools: serde_json::Value = serde_json::from_str(&specpnt(&root.0, &["tools", "--json"])).unwrap();
+    let tools = tools["tools"].as_array().unwrap();
+    // Nouns as the CLI spells them; everything else is a word of its own.
+    let nouns = [
+        ("requirements", "requirement"),
+        ("requirement", "requirement"),
+        ("areas", "area"),
+        ("area", "area"),
+        ("decisions", "decision"),
+        ("decision", "decision"),
+        ("milestones", "milestone"),
+        ("milestone", "milestone"),
+        ("documents", "document"),
+        ("document", "document"),
+        ("note", "note"),
+        ("project", "project"),
+        ("settings", "settings"),
+    ];
+    let global = ["message", "limit", "cursor"];
+    let mut covered = std::collections::BTreeSet::new();
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let path: Vec<String> = match name.split_once('_') {
+            Some((verb, noun)) => {
+                let (_, cli) = nouns
+                    .iter()
+                    .find(|(n, _)| *n == noun)
+                    .unwrap_or_else(|| panic!("{name}: no noun"));
+                vec![cli.to_string(), verb.to_string()]
+            }
+            None => vec![name.to_string()],
+        };
+        covered.insert(path[0].clone());
+        let mut args: Vec<&str> = path.iter().map(String::as_str).collect();
+        args.push("--help");
+        let help = specpnt(&root.0, &args);
+        for property in tool["inputSchema"]["properties"].as_object().unwrap().keys() {
+            if global.contains(&property.as_str()) {
+                continue;
+            }
+            let flag = format!("--{}", property.replace('_', "-"));
+            let positional = format!("<{}>", property.to_uppercase());
+            let optional = format!("[{}]", property.to_uppercase());
+            assert!(
+                help.contains(&flag) || help.contains(&positional) || help.contains(&optional),
+                "{name}: `specpnt {}` has neither {flag} nor {positional}\n{help}",
+                path.join(" ")
+            );
+        }
+        // The MCP manifest is the table: hints on every tool.
+        assert!(tool["annotations"]["readOnlyHint"].is_boolean(), "{name}");
+    }
+    // The other way: a CLI command is an operation unless it is for the
+    // person only (convention 9) or is setup.
+    let human = ["view", "init", "install", "tools", "rebuild", "mcp", "config", "help"];
+    let help = specpnt(&root.0, &["--help"]);
+    let commands: Vec<&str> = help
+        .lines()
+        .skip_while(|l| !l.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|l| !l.trim().is_empty())
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    assert!(commands.len() > 20, "{help}");
+    for command in commands {
+        assert!(
+            human.contains(&command) || covered.contains(command),
+            "`specpnt {command}` is no operation in the table"
+        );
+    }
+    for global in global {
+        assert!(
+            help.contains(&format!("--{global}")),
+            "--{global} is missing from --help"
+        );
+    }
+}
+
+/// Rebuilding changes stored data directly, so it asks for the project's
+/// name on a terminal and cannot run without one (SAFE-005).
+#[test]
+fn rebuild_needs_the_name_typed_on_a_terminal() {
+    let root = Folder::new("rebuild");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    let output = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(&root.0)
+        .env_remove("SPECPNT_SPEC")
+        .args(["rebuild"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("typed on a terminal"), "{error}");
+}

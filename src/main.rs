@@ -20,6 +20,8 @@ use specpnt::{
 
 #[derive(Parser)]
 #[command(
+    name = "specpnt",
+    bin_name = "specpnt",
     version,
     about = "Specifications as data: requirements, decisions, milestones and documents, versioned in SQLite and \
              committed to the spec's private git repository.",
@@ -149,7 +151,10 @@ enum Command {
     /// What is inconsistent in the spec. Exits 1 when there are errors.
     Check,
     /// Run a JSON list of operations as one change: [{"op": "add_requirement", ...}, ...]. `-` reads stdin.
-    Apply { file: PathBuf },
+    Apply {
+        /// A JSON file of the operations; `-` reads stdin.
+        operations: PathBuf,
+    },
     /// The operations `apply` and the MCP server take, with their arguments.
     Tools,
     /// The whole spec as JSON.
@@ -946,7 +951,7 @@ fn run(args: Args) -> Result<ExitCode> {
             let mut spec = open(&args, "cli")?;
             call(&mut spec, "check", json!({}))
         }
-        Command::Apply { file } => {
+        Command::Apply { operations: file } => {
             let mut spec = open(&args, "cli")?;
             let text = read_text(file)?;
             let ops: Vec<Value> = serde_json::from_str(&text).context("apply takes a JSON list of operations")?;
@@ -992,6 +997,17 @@ fn run(args: Args) -> Result<ExitCode> {
         }
         Command::Rebuild { to_journal } => {
             let mut spec = open(&args, "cli")?;
+            // Rebuilding changes the stored data without a revision (SAFE-005).
+            let name = spec.project()?.name;
+            eprintln!(
+                "{}",
+                if *to_journal {
+                    "This writes revisions only the database has back into the journal."
+                } else {
+                    "This rebuilds the database from the journal, dropping what only the database had."
+                }
+            );
+            typed_name(&name, "go ahead", "specpnt rebuild")?;
             let (count, files) = if *to_journal {
                 (spec.restore_journal()?, None)
             } else {
@@ -1067,6 +1083,22 @@ fn run(args: Args) -> Result<ExitCode> {
     }
 }
 
+/// The person types the project's name on a terminal before something that
+/// grants trust or changes stored data directly (convention 8.7). Never
+/// `--yes`, and never possible without a terminal, so never over MCP.
+fn typed_name(name: &str, what: &str, command: &str) -> Result<()> {
+    if !io::stdin().is_terminal() {
+        bail!("`{command}` asks for the project's name typed on a terminal: run it in one");
+    }
+    eprint!("Type the project's name ({name}) to {what}: ");
+    let mut typed = String::new();
+    io::stdin().read_line(&mut typed)?;
+    if typed.trim() != name {
+        bail!("left as it was: what was typed is not `{name}`");
+    }
+    Ok(())
+}
+
 /// A spec named on the command line, or the one found from here.
 fn spec_dir(args: &Args, named: &Option<PathBuf>) -> Result<Home> {
     let cwd = std::env::current_dir()?;
@@ -1137,9 +1169,6 @@ fn config(args: &Args, command: &ConfigCommand, json_out: bool) -> Result<ExitCo
         ConfigCommand::Set { spec, allow: powers } => {
             let home = spec_dir(args, spec)?;
             let name = Spec::open(home.clone(), "cli")?.project()?.name;
-            if !io::stdin().is_terminal() {
-                bail!("allowing agent powers is for the person to type: run `specpnt config set` in a terminal");
-            }
             eprintln!(
                 "Agents started with --allow-{} on {} will be able to {}.",
                 powers.join(" --allow-"),
@@ -1154,12 +1183,7 @@ fn config(args: &Args, command: &ConfigCommand, json_out: bool) -> Result<ExitCo
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            eprint!("Type the project's name ({name}) to allow it: ");
-            let mut typed = String::new();
-            io::stdin().read_line(&mut typed)?;
-            if typed.trim() != name {
-                bail!("not allowed: what was typed is not `{name}`");
-            }
+            typed_name(&name, "allow it", "specpnt config set")?;
             show(entry(&allow::set(&home.dir, powers)?));
         }
         ConfigCommand::Remove { spec, yes } => {
