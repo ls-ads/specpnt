@@ -80,7 +80,7 @@ pub struct Revision {
 impl Revision {
     pub fn summary(&self) -> Value {
         serde_json::json!({
-            "revision": self.id, "time": time::stamp(self.at), "actor": self.actor,
+            "revision": self.id, "time": time::rfc3339(self.at), "actor": self.actor,
             "kind": self.kind, "key": self.key, "op": self.op, "message": self.message,
         })
     }

@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Map, Value, json};
 
 use specpnt::{
-    check, git,
+    git,
     home::Home,
     install, mcp, model,
     render::{self, path_of},
@@ -36,6 +36,12 @@ struct Args {
     /// Why: recorded with each revision and used as the commit message.
     #[arg(long, short, global = true)]
     message: Option<String>,
+    /// Page size for lists (1 to 1000; 100 when left out).
+    #[arg(long, global = true)]
+    limit: Option<i64>,
+    /// Where the next page starts, from the last page's next_cursor.
+    #[arg(long, global = true)]
+    cursor: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -169,12 +175,9 @@ enum Command {
         #[arg(long)]
         to_journal: bool,
     },
-    /// Show or change the spec's settings.
-    Settings {
-        /// Commit after every change: on or off.
-        #[arg(long)]
-        auto_commit: Option<String>,
-    },
+    /// This spec's own settings, which travel with it.
+    #[command(subcommand)]
+    Settings(SettingsCommand),
     /// Serve MCP on stdio for an agent harness.
     Mcp {
         /// Let the agent accept requirements and decisions and mark what the owner said.
@@ -350,6 +353,18 @@ enum MilestoneCommand {
 }
 
 #[derive(Subcommand)]
+enum SettingsCommand {
+    /// Print the settings.
+    Show,
+    /// Change them.
+    Set {
+        /// Commit after every change.
+        #[arg(long, value_parser = ["on", "off"])]
+        auto_commit: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum DocCommand {
     List,
     /// Print a document's Markdown.
@@ -383,7 +398,21 @@ enum DocCommand {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        // Help and the version go to stdout as clap prints them; a usage
+        // error is one line, `specpnt: ...`, and exit 2 (convention 3.4, 6.3).
+        Err(error) if !error.use_stderr() => {
+            let _ = error.print();
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            let text = error.to_string();
+            let first = text.lines().next().unwrap_or_default().trim_start_matches("error: ");
+            eprintln!("specpnt: {first} (see --help)");
+            return ExitCode::from(2);
+        }
+    };
     match run(args) {
         Ok(code) => code,
         Err(error) => {
@@ -438,25 +467,38 @@ fn run(args: Args) -> Result<ExitCode> {
     let Some(command) = args.command.as_ref() else {
         return view(&args);
     };
+    let paging = (args.limit, args.cursor.clone());
+    // Every command that is an operation goes through the one table, so the
+    // CLI and MCP give the same result (convention 1 and 6.1).
     let call = |spec: &mut Spec, name: &str, tool_args: Value| -> Result<ExitCode> {
-        let tool = tools::find(name).context("internal: unknown tool")?;
-        if tool.write {
-            let (result, outcome) = spec.change(&message, |spec| tools::call(spec, name, &tool_args))?;
-            if json_out {
-                print_json(&json!({"result": result, "outcome": outcome.to_json()}));
-            } else {
-                print_result(name, &result);
-                print_outcome(&outcome);
+        let mut tool_args = tool_args;
+        if let Some(map) = tool_args.as_object_mut() {
+            if !message.is_empty() && tools::find(name).is_some_and(|t| t.write) && name != "set_settings" {
+                map.insert("message".into(), json!(message));
             }
-        } else {
-            let result = tools::call(spec, name, &tool_args)?;
-            if json_out {
-                print_json(&result);
-            } else {
-                print_result(name, &result);
+            if let Some(limit) = paging.0 {
+                map.insert("limit".into(), json!(limit));
+            }
+            if let Some(cursor) = &paging.1 {
+                map.insert("cursor".into(), json!(cursor));
             }
         }
-        Ok(ExitCode::SUCCESS)
+        let value = tools::run(spec, name, &tool_args)?;
+        if json_out {
+            print_json(&value);
+        } else {
+            print_value(name, &value);
+        }
+        // `check` with errors is a failure (convention 4).
+        Ok(
+            if name == "check" && value["result"]["errors"].as_u64().unwrap_or(0) > 0
+                || value["errors"].as_u64().unwrap_or(0) > 0
+            {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            },
+        )
     };
     match command {
         Command::View => view(&args),
@@ -539,8 +581,16 @@ fn run(args: Args) -> Result<ExitCode> {
             call(&mut spec, "overview", json!({}))
         }
         Command::Status => {
-            let spec = open(&args, "cli")?;
-            status(&spec, json_out)
+            let mut spec = open(&args, "cli")?;
+            // Where it is, for the person only: an agent is not told paths
+            // or remote addresses (convention 5.2).
+            if !json_out {
+                println!("spec       {}", spec.home.dir.display());
+                if let Some(remote) = git::remote_url(&spec.home.dir) {
+                    println!("remote     {remote}");
+                }
+            }
+            call(&mut spec, "status", json!({}))
         }
         Command::Requirement(command) => {
             let mut spec = open(&args, "cli")?;
@@ -864,50 +914,21 @@ fn run(args: Args) -> Result<ExitCode> {
             call(&mut spec, "search", json!({"query": query}))
         }
         Command::Check => {
-            let spec = open(&args, "cli")?;
-            let found = check::check(&spec)?;
-            if json_out {
-                print_json(&json!(found));
-            } else if found.is_empty() {
-                println!("nothing to report");
-            } else {
-                for f in &found {
-                    println!("{:<7}  {:<22}  {}", f.level, f.key, f.message);
-                }
-            }
-            Ok(if found.iter().any(|f| f.level == "error") {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            })
+            let mut spec = open(&args, "cli")?;
+            call(&mut spec, "check", json!({}))
         }
         Command::Apply { file } => {
             let mut spec = open(&args, "cli")?;
             let text = read_text(file)?;
             let ops: Vec<Value> = serde_json::from_str(&text).context("apply takes a JSON list of operations")?;
-            let message = if message.is_empty() {
-                format!("Apply {} operations", ops.len())
-            } else {
-                message.clone()
-            };
-            let (results, outcome) = tools::apply(&mut spec, &ops, &message)?;
-            if json_out {
-                print_json(&json!({"results": results, "outcome": outcome.to_json()}));
-            } else {
-                println!("{} operations applied", results.len());
-                print_outcome(&outcome);
-            }
-            Ok(ExitCode::SUCCESS)
+            call(&mut spec, "apply", json!({"operations": ops}))
         }
         Command::Tools => {
+            if json_out {
+                print_json(&json!({"tools": tools::TOOLS.iter().map(tools::manifest).collect::<Vec<_>>()}));
+                return Ok(ExitCode::SUCCESS);
+            }
             for tool in tools::TOOLS {
-                if json_out {
-                    print_json(
-                        &json!({"op": tool.name, "write": tool.write, "description": tool.description,
-                                       "arguments": tools::schema(tool)}),
-                    );
-                    continue;
-                }
                 let schema = tools::schema(tool);
                 let names: Vec<String> = schema["properties"]
                     .as_object()
@@ -929,63 +950,46 @@ fn run(args: Args) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Export => {
-            let spec = open(&args, "cli")?;
-            print_json(&json!(spec.snapshot()?));
-            Ok(ExitCode::SUCCESS)
+            let mut spec = open(&args, "cli")?;
+            call(&mut spec, "export", json!({}))
         }
         Command::Render { take_over, force } => {
-            let spec = open(&args, "cli")?;
-            let report = spec.render(*take_over, *force)?;
-            print_report(&report, json_out);
-            if spec.home.is_git()
-                && spec.home.settings()?.auto_commit
-                && let Some(commit) = spec.commit_owned(&if message.is_empty() {
-                    "Write the spec's files".to_string()
-                } else {
-                    message.clone()
-                })?
-            {
-                println!("committed {commit}");
-            }
-            Ok(ExitCode::SUCCESS)
+            let mut spec = open(&args, "cli")?;
+            call(&mut spec, "render", json!({"take_over": take_over, "force": force}))
         }
         Command::Sync { push } => {
-            let spec = open(&args, "cli")?;
-            let report = spec.render(false, false)?;
-            print_report(&report, json_out);
-            let message = if message.is_empty() {
-                "Update the spec".to_string()
-            } else {
-                message.clone()
-            };
-            match spec.commit_owned(&message)? {
-                Some(commit) => println!("committed {commit}"),
-                None => println!("nothing to commit"),
-            }
-            if *push {
-                println!("pushed to {}", git::push(&spec.home.dir)?);
-            }
-            Ok(ExitCode::SUCCESS)
+            let mut spec = open(&args, "cli")?;
+            call(&mut spec, "sync", json!({"push": push}))
         }
         Command::Rebuild { to_journal } => {
             let mut spec = open(&args, "cli")?;
-            if *to_journal {
-                println!("{} revisions written back to the journal", spec.restore_journal()?);
+            let (count, files) = if *to_journal {
+                (spec.restore_journal()?, None)
             } else {
-                println!("{} revisions replayed from the journal", spec.rebuild_from_journal()?);
-                print_report(&spec.render(false, false)?, json_out);
+                (spec.rebuild_from_journal()?, Some(spec.render(false, false)?))
+            };
+            let value = tools::compact(json!({"result": {"revisions": count, "to_journal": to_journal},
+                                              "changed": {"files": files}}));
+            if json_out {
+                print_json(&value);
+            } else if *to_journal {
+                println!("{count} revisions written back to the journal");
+            } else {
+                println!("{count} revisions replayed from the journal");
+                print_changed(&value);
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Settings { auto_commit } => {
-            let spec = open(&args, "cli")?;
-            let mut settings = spec.home.settings()?;
-            if let Some(value) = auto_commit {
-                settings.auto_commit = matches!(value.as_str(), "on" | "true" | "yes" | "1");
-                spec.home.save_settings(&settings)?;
+        Command::Settings(command) => {
+            let mut spec = open(&args, "cli")?;
+            match command {
+                SettingsCommand::Show => call(&mut spec, "show_settings", json!({})),
+                SettingsCommand::Set { auto_commit } => call(
+                    &mut spec,
+                    "set_settings",
+                    arguments(vec![("auto_commit", auto_commit.as_ref().map(|v| json!(v == "on")))]),
+                ),
             }
-            print_json(&json!(settings));
-            Ok(ExitCode::SUCCESS)
         }
         Command::Mcp {
             allow_accept,
@@ -1011,96 +1015,6 @@ fn view(args: &Args) -> Result<ExitCode> {
     }
     let mut spec = open(args, "tui")?;
     tui::run(&mut spec)?;
-    Ok(ExitCode::SUCCESS)
-}
-
-fn status(spec: &Spec, json_out: bool) -> Result<ExitCode> {
-    let snapshot = spec.snapshot()?;
-    let manifest = render::Manifest::load(&spec.home)?;
-    let wanted = render::files(&snapshot);
-    let stale: Vec<&String> = wanted
-        .iter()
-        .filter(|(path, content)| {
-            fs::read_to_string(spec.home.dir.join(path.as_str()))
-                .map(|t| render::hash(&t) != render::hash(content))
-                .unwrap_or(true)
-        })
-        .map(|(path, _)| path)
-        .collect();
-    let git_status = spec
-        .home
-        .is_git()
-        .then(|| git::status(&spec.home.dir).unwrap_or_default());
-    let value = json!({
-        "spec": spec.home.dir.display().to_string(),
-        "database": spec.home.db_path().display().to_string(),
-        "project": snapshot.project,
-        "requirements": spec::Snapshot::counts(snapshot.requirements.iter()),
-        "decisions": snapshot.decisions.len(),
-        "milestones": snapshot.milestones.len(),
-        "documents": snapshot.documents.len(),
-        "revisions": spec.store.last_seq()?,
-        "files_owned": manifest.files.len(),
-        "files_not_matching": stale,
-        "unmanaged_files": spec.unowned_files()?,
-        "git": git_status.as_ref().map(|lines| json!({
-            "remote": git::remote_url(&spec.home.dir),
-            "branch": git::branch(&spec.home.dir),
-            "ahead_behind": git::ahead_behind(&spec.home.dir),
-            "uncommitted": lines,
-        })),
-        "auto_commit": spec.home.settings()?.auto_commit,
-    });
-    if json_out {
-        print_json(&value);
-        return Ok(ExitCode::SUCCESS);
-    }
-    println!("spec       {}", spec.home.dir.display());
-    println!("project    {}", snapshot.project.name);
-    let counts = spec::Snapshot::counts(snapshot.requirements.iter());
-    println!(
-        "items      {} requirements ({} proposed, {} accepted, {} built, {} dropped), {} decisions, {} milestones, {} documents",
-        snapshot.requirements.len(),
-        counts["proposed"],
-        counts["accepted"],
-        counts["built"],
-        counts["dropped"],
-        snapshot.decisions.len(),
-        snapshot.milestones.len(),
-        snapshot.documents.len()
-    );
-    println!("revisions  {}", spec.store.last_seq()?);
-    if stale.is_empty() {
-        println!("files      match the database");
-    } else {
-        println!(
-            "files      {} do not match the database: {} (`specpnt check` says why)",
-            stale.len(),
-            stale.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
-        );
-    }
-    let unmanaged = spec.unowned_files()?;
-    if !unmanaged.is_empty() {
-        println!("own files  {} files are the person's own, left alone", unmanaged.len());
-    }
-    match git_status {
-        Some(lines) => {
-            println!(
-                "git        {} on {}{}",
-                git::remote_url(&spec.home.dir).unwrap_or_else(|| "no remote".into()),
-                git::branch(&spec.home.dir).unwrap_or_default(),
-                git::ahead_behind(&spec.home.dir)
-                    .map(|(ahead, behind)| format!(", {ahead} ahead, {behind} behind"))
-                    .unwrap_or_default()
-            );
-            if lines.is_empty() {
-                println!("           clean");
-            } else {
-                println!("           {} uncommitted changes", lines.len());
-            }
-        }
-        None => println!("git        not a repository (`specpnt install git`)"),
-    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1137,8 +1051,19 @@ fn show(spec: &mut Spec, key: &str, json_out: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Compact JSON, alone on stdout (convention 6.1 and 7.6).
 fn print_json(value: &Value) {
-    println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+    println!("{}", serde_json::to_string(value).unwrap_or_default());
+}
+
+/// RFC 3339 from JSON, as people read it: `YYYY-MM-DD HH:MM:SS`.
+fn text_time(value: &Value) -> String {
+    value
+        .as_str()
+        .unwrap_or_default()
+        .replacen('T', " ", 1)
+        .trim_end_matches('Z')
+        .to_string()
 }
 
 fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -1172,7 +1097,7 @@ fn print_history(history: &Value) {
         for h in items {
             println!(
                 "  {}  {:<4} {}  ({})",
-                str_of(h, "time"),
+                text_time(&h["time"]),
                 str_of(h, "actor"),
                 str_of(h, "message"),
                 spec::short(str_of(h, "revision"))
@@ -1184,7 +1109,7 @@ fn print_history(history: &Value) {
 /// Text for a tool's result, for a person at a terminal.
 fn print_result(tool: &str, result: &Value) {
     let empty = Vec::new();
-    let items = result.as_array().unwrap_or(&empty);
+    let items = result["items"].as_array().or(result.as_array()).unwrap_or(&empty);
     match tool {
         "list_requirements" => {
             for r in items {
@@ -1289,7 +1214,7 @@ fn print_result(tool: &str, result: &Value) {
             for h in items {
                 println!(
                     "{}  {:<4} {:<7} {:<12} {}  ({})",
-                    str_of(h, "time"),
+                    text_time(&h["time"]),
                     str_of(h, "actor"),
                     str_of(h, "op"),
                     str_of(h, "key"),
@@ -1326,9 +1251,97 @@ fn print_result(tool: &str, result: &Value) {
             str_of(result, "op"),
             str_of(result, "key")
         ),
+        "status" => print_status(result),
+        "check" => {
+            let found = result["findings"].as_array().unwrap_or(&empty);
+            if found.is_empty() {
+                println!("nothing to report");
+            }
+            for f in found {
+                println!(
+                    "{:<7}  {:<22}  {}",
+                    str_of(f, "level"),
+                    str_of(f, "key"),
+                    str_of(f, "message")
+                );
+            }
+        }
+        "apply" => println!(
+            "{} operations applied",
+            result["results"].as_array().map_or(0, Vec::len)
+        ),
+        "show_settings" | "set_settings" => println!(
+            "auto-commit  {}",
+            if result["auto_commit"].as_bool().unwrap_or(false) {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+        "render" | "sync" => {
+            if result["pushed"].as_bool().unwrap_or(false) {
+                println!("pushed");
+            }
+        }
         "delete_document" | "set_project" => {}
         _ => print_json(result),
     }
+}
+
+fn print_status(s: &Value) {
+    let c = &s["requirements"];
+    println!("project    {}", str_of(s, "project"));
+    println!(
+        "items      {} requirements ({} proposed, {} accepted, {} built, {} dropped), {} decisions, {} milestones, {} documents",
+        c.as_object()
+            .map_or(0, |m| m.values().filter_map(Value::as_u64).sum::<u64>()),
+        c["proposed"],
+        c["accepted"],
+        c["built"],
+        c["dropped"],
+        s["decisions"],
+        s["milestones"],
+        s["documents"]
+    );
+    println!("revisions  {}", s["revisions"]);
+    match s["files_not_matching"].as_array() {
+        Some(stale) => println!(
+            "files      {} do not match the database: {} (`specpnt check` says why)",
+            stale.len(),
+            stale.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+        ),
+        None => println!("files      match the database"),
+    }
+    if let Some(n) = s["files_not_owned"].as_u64().filter(|n| *n > 0) {
+        println!("own files  {n} files are the person's own, left alone");
+    }
+    let g = &s["git"];
+    if g.is_object() {
+        let remote = if g["remote"].as_bool().unwrap_or(false) {
+            ""
+        } else {
+            " (no remote)"
+        };
+        let ab = match (g["ahead"].as_u64(), g["behind"].as_u64()) {
+            (Some(a), Some(b)) => format!(", {a} ahead, {b} behind"),
+            _ => String::new(),
+        };
+        println!("git        {}{remote}{ab}", str_of(g, "branch"));
+        match g["uncommitted"].as_u64().filter(|n| *n > 0) {
+            Some(n) => println!("           {n} uncommitted changes"),
+            None => println!("           clean"),
+        }
+    } else {
+        println!("git        not a repository (`specpnt install git`)");
+    }
+    println!(
+        "settings   auto-commit {}",
+        if s["auto_commit"].as_bool().unwrap_or(false) {
+            "on"
+        } else {
+            "off"
+        }
+    );
 }
 
 fn print_overview(o: &Value) {
@@ -1380,43 +1393,52 @@ fn print_overview(o: &Value) {
     }
 }
 
-fn print_outcome(outcome: &spec::Outcome) {
-    if outcome.changes.is_empty() {
-        println!("nothing changed");
+/// What a write changed, for a person. Notes go to stderr (convention 6.2).
+fn print_changed(value: &Value) {
+    let changed = &value["changed"];
+    let empty = Vec::new();
+    let list = |key: &str| changed["files"][key].as_array().unwrap_or(&empty).clone();
+    for path in list("written") {
+        println!("wrote {}", path.as_str().unwrap_or_default());
     }
-    if let Some(commit) = &outcome.commit {
-        println!("committed {commit}");
+    for path in list("removed") {
+        println!("removed {}", path.as_str().unwrap_or_default());
     }
-    for note in &outcome.notes {
-        eprintln!("note: {note}");
+    for path in list("kept_edited") {
+        eprintln!(
+            "note: kept {}: edited by hand (--force replaces it)",
+            path.as_str().unwrap_or_default()
+        );
     }
-    if !outcome.files.kept_unowned.is_empty() {
+    let unowned = list("kept_unowned");
+    if !unowned.is_empty() {
+        let names: Vec<&str> = unowned.iter().filter_map(Value::as_str).collect();
         eprintln!(
             "note: left {} files specpnt did not write: {} (`specpnt render --take-over` replaces them)",
-            outcome.files.kept_unowned.len(),
-            outcome.files.kept_unowned.join(", ")
+            names.len(),
+            names.join(", ")
         );
+    }
+    if changed.get("changes").is_none() && changed.get("files").is_none() && changed.get("commit").is_none() {
+        println!("nothing changed");
+    }
+    if let Some(commit) = changed["commit"].as_str() {
+        println!("committed {commit}");
+    }
+    for note in value["notes"].as_array().unwrap_or(&empty) {
+        eprintln!("note: {}", note.as_str().unwrap_or_default());
     }
 }
 
-fn print_report(report: &render::Report, json_out: bool) {
-    if json_out {
-        print_json(&json!(report));
-        return;
-    }
-    for path in &report.written {
-        println!("wrote {path}");
-    }
-    for path in &report.removed {
-        println!("removed {path}");
-    }
-    for path in &report.kept_edited {
-        println!("kept {path}: edited by hand (--force replaces it)");
-    }
-    for path in &report.kept_unowned {
-        println!("kept {path}: not written by specpnt (--take-over replaces it)");
-    }
-    if report == &render::Report::default() {
-        println!("files match the database");
+/// Text for an operation's result, for a person at a terminal.
+fn print_value(name: &str, value: &Value) {
+    if tools::find(name).is_some_and(|t| t.write) {
+        print_result(name, &value["result"]);
+        print_changed(value);
+    } else {
+        print_result(name, value);
+        if let Some(next) = value["next_cursor"].as_str() {
+            eprintln!("note: more follow: --cursor {next}");
+        }
     }
 }

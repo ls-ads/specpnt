@@ -1,16 +1,17 @@
 //! The operations, by name, with JSON arguments: what `specpnt mcp` lists
-//! as tools and what `specpnt apply` runs from a file. One table, so an
-//! agent and a batch file can do exactly the same things. (MCP-001)
+//! as tools, what the CLI runs and what `apply` runs from a list. One table,
+//! so an agent and a person can do exactly the same things (convention 1).
 //!
-//! A write runs inside the change its caller opened: one tool call, or a
-//! whole `apply` file, which lands entirely or not at all.
+//! `run` is the one entry point for both faces: it validates, opens the
+//! change a write needs, and returns the one result schema (convention 7.6).
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    check,
+    check, git,
     model::*,
+    render,
     spec::{DocumentEdit, Filter, MilestoneEdit, NewDecision, NewRequirement, RequirementEdit, Spec},
 };
 
@@ -255,7 +256,7 @@ pub const TOOLS: &[Tool] = &[
         write: false,
         properties: || {
             json!({"kind": {"enum": ["requirement", "decision", "milestone", "document", "area", "project"]},
-                   "key": s(), "limit": i("Default 50.")})
+                   "key": s()})
         },
         required: &[],
     },
@@ -282,12 +283,98 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "export",
-        description: "The whole spec as JSON.",
+        description: "Every item in the spec, one page at a time: each with its kind and its fields.",
         write: false,
         properties: || json!({}),
         required: &[],
     },
+    Tool {
+        name: "status",
+        description: "Where the spec stands, from local state only: counts, files, git. A good first call.",
+        write: false,
+        properties: || json!({}),
+        required: &[],
+    },
+    Tool {
+        name: "apply",
+        description: "Run a list of changes, each `{\"op\": NAME, ...arguments}`, as one change: all land or none.",
+        write: true,
+        properties: || {
+            json!({"operations": {"type": "array", "items": {"type": "object"}, "description": "The changes, in order."},
+                   "message": message()})
+        },
+        required: &["operations"],
+    },
+    Tool {
+        name: "render",
+        description: "Write the spec's Markdown from the database. Replacing a file the person wrote or edited \
+                      (take_over, force) is the person's to do.",
+        write: true,
+        properties: || {
+            json!({"take_over": b("Replace files specpnt did not write."),
+                   "force": b("Replace files edited by hand since specpnt wrote them."), "message": message()})
+        },
+        required: &[],
+    },
+    Tool {
+        name: "sync",
+        description: "Write and commit the spec's files now, if any changed (changes are normally committed as \
+                      they are made), and push when asked.",
+        write: true,
+        properties: || json!({"message": message(), "push": b("Push the spec repository afterwards (--allow-push).")}),
+        required: &[],
+    },
+    Tool {
+        name: "show_settings",
+        description: "This spec's own settings, which travel with it.",
+        write: false,
+        properties: || json!({}),
+        required: &[],
+    },
+    Tool {
+        name: "set_settings",
+        description: "Change this spec's own settings.",
+        write: true,
+        properties: || json!({"auto_commit": b("Commit each change as it is made.")}),
+        required: &[],
+    },
 ];
+
+/// Operations that return a list, a page at a time (convention 7.9).
+const PAGED: &[&str] = &[
+    "list_requirements",
+    "list_areas",
+    "list_decisions",
+    "list_milestones",
+    "list_documents",
+    "history",
+    "search",
+    "export",
+];
+const PAGE: i64 = 100;
+const MAX_PAGE: i64 = 1000;
+
+/// Writes that run outside a revision of their own: they open no change,
+/// or open their own.
+const OWN_CHANGE: &[&str] = &["apply", "render", "sync", "set_settings"];
+
+/// MCP tool annotations (convention 7.4). Every change is a revision that
+/// `revert` undoes, so nothing here is destructive.
+pub fn annotations(tool: &Tool) -> Value {
+    let idempotent = !tool.write
+        || !matches!(
+            tool.name,
+            "add_requirement" | "add_area" | "add_decision" | "add_decision_note" | "revert" | "apply"
+        );
+    json!({"readOnlyHint": !tool.write, "destructiveHint": false, "idempotentHint": idempotent,
+           "openWorldHint": tool.name == "sync"})
+}
+
+/// The tool as MCP's tools/list and `specpnt tools` show it.
+pub fn manifest(tool: &Tool) -> Value {
+    json!({"name": tool.name, "description": tool.description, "inputSchema": schema(tool),
+           "annotations": annotations(tool)})
+}
 
 pub fn find(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|t| t.name == name)
@@ -295,13 +382,24 @@ pub fn find(name: &str) -> Option<&'static Tool> {
 
 pub fn schema(tool: &Tool) -> Value {
     let mut properties = (tool.properties)();
-    if let Some(map) = properties.as_object_mut()
-        && tool.name == "set_status"
-    {
-        map.insert(
-            "id".into(),
-            json!({"type": "string", "description": "One ID (or use ids)."}),
-        );
+    if let Some(map) = properties.as_object_mut() {
+        if tool.name == "set_status" {
+            map.insert(
+                "id".into(),
+                json!({"type": "string", "description": "One ID (or use ids)."}),
+            );
+        }
+        if PAGED.contains(&tool.name) {
+            map.insert(
+                "limit".into(),
+                json!({"type": "integer", "minimum": 1, "maximum": MAX_PAGE,
+                       "description": format!("Page size; {PAGE} when left out.")}),
+            );
+            map.insert(
+                "cursor".into(),
+                json!({"type": "string", "description": "From the last page's next_cursor."}),
+            );
+        }
     }
     json!({"type": "object", "properties": properties, "required": tool.required, "additionalProperties": false})
 }
@@ -379,7 +477,15 @@ fn mismatch(property: &Value, value: &Value) -> Option<String> {
         "null" => value.is_null(),
         _ => true,
     });
-    (!fits).then(|| format!("a {}", types.join(" or ")))
+    if !fits {
+        return Some(format!("a {}", types.join(" or ")));
+    }
+    // A number out of range is refused, never clamped (convention 7.5).
+    let n = value.as_i64()?;
+    let low = property.get("minimum").and_then(Value::as_i64);
+    let high = property.get("maximum").and_then(Value::as_i64);
+    (low.is_some_and(|l| n < l) || high.is_some_and(|h| n > h))
+        .then(|| format!("from {} to {}", low.unwrap_or(i64::MIN), high.unwrap_or(i64::MAX)))
 }
 
 /// Refuse arguments a tool does not take, so a misspelt one is not ignored.
@@ -627,7 +733,7 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             spec.history(
                 text(a, "kind").as_deref(),
                 text(a, "key").map(|k| k.trim().to_string()).as_deref(),
-                int(a, "limit").unwrap_or(50).clamp(1, 10_000) as u32,
+                u32::MAX,
             )?
             .iter()
             .map(|r| r.summary())
@@ -635,10 +741,189 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
         ),
         "revert" => json!(spec.revert(&need(a, "revision")?)?.summary()),
         "search" => json!(spec.search(&need(a, "query")?)?),
-        "check" => json!(check::check(spec)?),
-        "export" => json!(spec.snapshot()?),
+        "check" => {
+            let found = check::check(spec)?;
+            json!({"errors": found.iter().filter(|f| f.level == "error").count(), "findings": found})
+        }
+        "export" => {
+            let s = spec.snapshot()?;
+            let mut items = vec![json!({"kind": PROJECT, "project": s.project})];
+            let tagged = |kind: &str, v: Value| {
+                let mut v = v;
+                v["kind"] = json!(kind);
+                v
+            };
+            items.extend(s.areas.iter().map(|x| tagged(AREA, json!(x))));
+            items.extend(s.milestones.iter().map(|x| tagged(MILESTONE, json!(x))));
+            items.extend(s.requirements.iter().map(|x| tagged(REQUIREMENT, json!(x))));
+            items.extend(s.decisions.iter().map(|x| tagged(DECISION, json!(x))));
+            items.extend(s.documents.iter().map(|x| tagged(DOCUMENT, json!(x))));
+            json!(items)
+        }
+        "status" => spec_status(spec)?,
+        "show_settings" => json!(spec.home.settings()?),
         _ => bail!("there is no tool `{name}`"),
     })
+}
+
+/// Where the spec stands, from local state only (convention 4): no
+/// remote calls, and no paths or remote addresses (convention 5.2).
+fn spec_status(spec: &Spec) -> Result<Value> {
+    let snapshot = spec.snapshot()?;
+    let wanted = render::files(&snapshot);
+    let stale: Vec<&String> = wanted
+        .iter()
+        .filter(|(path, content)| {
+            std::fs::read_to_string(spec.home.dir.join(path.as_str()))
+                .map(|t| render::hash(&t) != render::hash(content))
+                .unwrap_or(true)
+        })
+        .map(|(path, _)| path)
+        .collect();
+    let git = spec.home.is_git().then(|| {
+        let (ahead, behind) = git::ahead_behind(&spec.home.dir).unzip();
+        json!({"branch": git::branch(&spec.home.dir), "remote": git::remote_url(&spec.home.dir).is_some(),
+               "ahead": ahead, "behind": behind,
+               "uncommitted": git::status(&spec.home.dir).unwrap_or_default().len()})
+    });
+    Ok(json!({
+        "project": snapshot.project.name,
+        "requirements": crate::spec::Snapshot::counts(snapshot.requirements.iter()),
+        "decisions": snapshot.decisions.len(),
+        "milestones": snapshot.milestones.len(),
+        "documents": snapshot.documents.len(),
+        "revisions": spec.store.last_seq()?,
+        "files_not_matching": stale,
+        "files_not_owned": spec.unowned_files()?.len(),
+        "git": git,
+        "auto_commit": spec.home.settings()?.auto_commit,
+    }))
+}
+
+/// Drop null, empty strings, empty lists and empty objects, so a result
+/// carries only what it says (convention 7.6). `false` and `0` stay: they
+/// are answers, not absences.
+pub fn compact(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, compact(v)))
+                .filter(|(_, v)| !is_empty(v))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(compact).collect()),
+        other => other,
+    }
+}
+
+fn is_empty(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
+/// One page of a list, in an object (convention 7.9). The cursor is the
+/// offset, but callers treat it as opaque.
+fn page(items: Value, args: &Value) -> Result<Value> {
+    let items = match items {
+        Value::Array(items) => items,
+        other => return Ok(other),
+    };
+    let limit = int(args, "limit").unwrap_or(PAGE) as usize;
+    let start = match text(args, "cursor") {
+        None => 0,
+        Some(c) => c
+            .strip_prefix('o')
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|n| *n <= items.len())
+            .ok_or_else(|| anyhow!("`cursor` is not one this list gave out; start again without it"))?,
+    };
+    let end = (start + limit).min(items.len());
+    let next = (end < items.len()).then(|| format!("o{end}"));
+    Ok(json!({"items": items[start..end], "next_cursor": next}))
+}
+
+/// What a write changed, in the one schema both faces use (convention 7.10).
+fn envelope(result: Value, outcome: &crate::spec::Outcome) -> Value {
+    json!({"result": result,
+           "changed": {"revisions": outcome.revisions, "changes": outcome.changes,
+                       "files": outcome.files, "commit": outcome.commit},
+           "notes": outcome.notes})
+}
+
+/// Run one operation for either face and return its result, compacted.
+/// The spec's actor and powers say who is asking.
+pub fn run(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
+    let tool = find(name).ok_or_else(|| anyhow!("there is no operation `{name}`; `specpnt tools` lists them"))?;
+    check_arguments(tool, args)?;
+    let message = text(args, "message").unwrap_or_default();
+    let value = if !tool.write {
+        spec.refresh()?;
+        let value = call(spec, name, args)?;
+        if PAGED.contains(&name) {
+            page(value, args)?
+        } else {
+            value
+        }
+    } else if !OWN_CHANGE.contains(&name) {
+        let (result, outcome) = spec.change(&message, |spec| call(spec, name, args))?;
+        envelope(result, &outcome)
+    } else {
+        match name {
+            "apply" => {
+                let ops = args["operations"].as_array().cloned().unwrap_or_default();
+                let message = if message.is_empty() {
+                    format!("Apply {} operations", ops.len())
+                } else {
+                    message
+                };
+                let (results, outcome) = apply(spec, &ops, &message)?;
+                envelope(json!({"results": results}), &outcome)
+            }
+            "render" | "sync" => {
+                let take_over = flag(args, "take_over").unwrap_or(false);
+                let force = flag(args, "force").unwrap_or(false);
+                if (take_over || force) && spec.actor == "mcp" {
+                    bail!(
+                        "replacing files the person wrote or edited is theirs to do: `specpnt render --take-over` or `--force` in a terminal"
+                    );
+                }
+                let push = flag(args, "push").unwrap_or(false);
+                if push && !spec.push_power {
+                    bail!("pushing needs --allow-push, which the person grants when starting `specpnt mcp`");
+                }
+                spec.refresh()?;
+                let files = spec.render(take_over, force)?;
+                let auto = spec.home.settings()?.auto_commit;
+                let commit = if spec.home.is_git() && (name == "sync" || auto) {
+                    let message = if message.is_empty() {
+                        "Update the spec".to_string()
+                    } else {
+                        message
+                    };
+                    spec.commit_owned(&message)?
+                } else {
+                    None
+                };
+                let pushed = if push { Some(git::push(&spec.home.dir)?) } else { None };
+                json!({"result": {"pushed": pushed.is_some()}, "changed": {"files": files, "commit": commit}})
+            }
+            "set_settings" => {
+                let mut settings = spec.home.settings()?;
+                if let Some(on) = flag(args, "auto_commit") {
+                    settings.auto_commit = on;
+                }
+                spec.home.save_settings(&settings)?;
+                json!({"result": settings})
+            }
+            _ => bail!("internal: `{name}` has no runner"),
+        }
+    };
+    Ok(compact(value))
 }
 
 /// Run a list of operations, each `{"op": NAME, ...arguments}`, as one
@@ -647,8 +932,8 @@ pub fn apply(spec: &mut Spec, ops: &[Value], message: &str) -> Result<(Vec<Value
     for (n, op) in ops.iter().enumerate() {
         let name = op.get("op").and_then(Value::as_str).unwrap_or_default();
         let tool = find(name).ok_or_else(|| anyhow!("operation {} has no known `op` (got `{name}`)", n + 1))?;
-        if !tool.write {
-            bail!("operation {} (`{name}`) only reads; apply takes changes", n + 1);
+        if !tool.write || OWN_CHANGE.contains(&name) {
+            bail!("operation {} (`{name}`) is not a change apply can batch", n + 1);
         }
     }
     spec.change(message, |spec| {
@@ -723,6 +1008,61 @@ mod tests {
             decisions.contains("**Note, 2026-12-11:** Scope narrowed."),
             "{decisions}"
         );
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    #[test]
+    fn results_are_compact_objects_and_lists_come_in_pages() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        run(&mut spec, "add_area", &json!({"code": "SAFE", "title": "safety"})).unwrap();
+        for n in 0..3 {
+            run(
+                &mut spec,
+                "add_requirement",
+                &json!({"area": "SAFE", "statement": format!("Rule {n}.")}),
+            )
+            .unwrap();
+        }
+        // A write reports what it changed in one schema.
+        let added = run(
+            &mut spec,
+            "add_requirement",
+            &json!({"area": "SAFE", "statement": "Last."}),
+        )
+        .unwrap();
+        assert_eq!(added["result"]["id"], "SAFE-004");
+        assert!(added["changed"]["revisions"].is_array(), "{added}");
+        assert!(
+            added["result"].get("note").is_none(),
+            "empty fields are left out: {added}"
+        );
+        assert_eq!(added["result"]["said"], false, "false is an answer and stays");
+        // Pages, with an opaque cursor.
+        let first = run(&mut spec, "list_requirements", &json!({"limit": 3})).unwrap();
+        assert_eq!(first["items"].as_array().unwrap().len(), 3);
+        let cursor = first["next_cursor"].as_str().unwrap().to_string();
+        let rest = run(&mut spec, "list_requirements", &json!({"limit": 3, "cursor": cursor})).unwrap();
+        assert_eq!(rest["items"].as_array().unwrap().len(), 1);
+        assert!(rest.get("next_cursor").is_none());
+        // Out of range is refused, not clamped.
+        let error = run(&mut spec, "history", &json!({"limit": 0})).unwrap_err();
+        assert!(format!("{error:#}").contains("from 1 to 1000"), "{error:#}");
+        // apply, check, status and settings are operations too.
+        let applied = run(
+            &mut spec,
+            "apply",
+            &json!({"operations": [{"op": "add_area", "code": "NAV", "title": "keys"}]}),
+        )
+        .unwrap();
+        assert_eq!(applied["result"]["results"].as_array().unwrap().len(), 1);
+        assert!(run(&mut spec, "apply", &json!({"operations": [{"op": "sync"}]})).is_err());
+        assert_eq!(run(&mut spec, "check", &json!({})).unwrap()["errors"], json!(0));
+        assert_eq!(run(&mut spec, "status", &json!({})).unwrap()["project"], "demo");
+        let off = run(&mut spec, "set_settings", &json!({"auto_commit": false})).unwrap();
+        assert_eq!(off["result"]["auto_commit"], false);
+        assert!(run(&mut spec, "set_settings", &json!({"auto_commit": "maybe"})).is_err());
+        assert!(run(&mut spec, "nope", &json!({})).is_err());
         std::fs::remove_dir_all(project).ok();
     }
 }

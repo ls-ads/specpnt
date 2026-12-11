@@ -13,10 +13,10 @@
 
 use std::io::{self, BufRead, Write};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::{git, spec::Spec, tools};
+use crate::{spec::Spec, tools};
 
 const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MODERN_VERSIONS: &[&str] = &["2026-07-28"];
@@ -48,80 +48,20 @@ pub struct Powers {
 
 pub struct Server {
     spec: Spec,
-    powers: Powers,
-}
-
-fn tool(name: &str, description: &str, schema: Value) -> Value {
-    json!({"name": name, "description": description, "inputSchema": schema})
 }
 
 impl Server {
     pub fn new(mut spec: Spec, powers: Powers) -> Server {
         spec.actor = "mcp".into();
         spec.owner_powers = powers.accept;
-        Server { spec, powers }
+        spec.push_power = powers.push;
+        Server { spec }
     }
 
+    /// Every operation, always: the manifest does not change with the
+    /// powers granted (convention 7.8).
     pub fn tools(&self) -> Vec<Value> {
-        let mut list: Vec<Value> = tools::TOOLS
-            .iter()
-            .map(|t| tool(t.name, t.description, tools::schema(t)))
-            .collect();
-        let mut sync = json!({"message": {"type": "string", "description": "The commit message."}});
-        if self.powers.push {
-            sync["push"] = json!({"type": "boolean", "description": "Push the spec repository afterwards."});
-        }
-        list.push(tool(
-            "sync",
-            "Commit the spec's files now, if any changed (changes are normally committed as they are made).",
-            json!({"type": "object", "properties": sync, "additionalProperties": false}),
-        ));
-        list
-    }
-
-    fn call(&mut self, name: &str, args: &Value) -> Result<Value> {
-        if name == "sync" {
-            return self.sync(args);
-        }
-        let Some(tool) = tools::find(name) else {
-            bail!("there is no tool `{name}`")
-        };
-        if !tool.write {
-            self.spec.refresh()?;
-            return tools::call(&mut self.spec, name, args);
-        }
-        let message = args
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let (result, outcome) = self.spec.change(&message, |spec| tools::call(spec, name, args))?;
-        Ok(json!({"result": result, "changes": outcome.changes, "commit": outcome.commit, "notes": outcome.notes}))
-    }
-
-    fn sync(&mut self, args: &Value) -> Result<Value> {
-        for key in args
-            .as_object()
-            .map(|m| m.keys().cloned().collect::<Vec<_>>())
-            .unwrap_or_default()
-        {
-            if key != "message" && !(key == "push" && self.powers.push) {
-                bail!("sync takes no `{key}` here");
-            }
-        }
-        let message = args
-            .get("message")
-            .and_then(Value::as_str)
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or("Update the spec");
-        self.spec.render(false, false)?;
-        let commit = self.spec.commit_owned(message)?;
-        let pushed = if args.get("push").and_then(Value::as_bool).unwrap_or(false) {
-            Some(git::push(&self.spec.home.dir)?)
-        } else {
-            None
-        };
-        Ok(json!({"commit": commit, "pushed": pushed}))
+        tools::TOOLS.iter().map(tools::manifest).collect()
     }
 
     pub fn serve(&mut self, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
@@ -227,8 +167,12 @@ impl Server {
                 if !arguments.is_object() {
                     return Err((INVALID_PARAMS, "a tool's arguments are an object".to_string()));
                 }
-                let (text, failed) = match self.call(name, &arguments) {
-                    Ok(value) => (serde_json::to_string_pretty(&value).unwrap_or_default(), false),
+                // An unknown tool is a protocol error, not a tool failure (convention 7.7).
+                if tools::find(name).is_none() {
+                    return Err((INVALID_PARAMS, format!("there is no tool `{name}`")));
+                }
+                let (text, failed) = match tools::run(&mut self.spec, name, &arguments) {
+                    Ok(value) => (serde_json::to_string(&value).unwrap_or_default(), false),
                     Err(error) => (format!("{error:#}"), true),
                 };
                 Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
@@ -328,7 +272,22 @@ mod tests {
         );
         assert!(failed && text.contains("--allow-accept"), "{text}");
         let (text, failed) = call(&mut server, "sync", json!({"push": true}));
-        assert!(failed && text.contains("push"), "{text}");
+        assert!(failed && text.contains("--allow-push"), "{text}");
+        // A person's files are theirs to replace.
+        let (text, failed) = call(&mut server, "render", json!({"take_over": true}));
+        assert!(failed && text.contains("--take-over"), "{text}");
+        // An unknown tool is a protocol error (convention 7.7).
+        let reply = server
+            .answer(&json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                            "params": {"name": "nope", "arguments": {}}}))
+            .unwrap();
+        assert_eq!(reply["error"]["code"], INVALID_PARAMS);
+        // Every tool is listed with its hints, whatever was granted.
+        let tools = server.tools();
+        let sync = tools.iter().find(|t| t["name"] == "sync").unwrap();
+        assert!(sync["inputSchema"]["properties"]["push"].is_object());
+        assert_eq!(sync["annotations"]["openWorldHint"], true);
+        assert!(tools.iter().all(|t| t["annotations"]["readOnlyHint"].is_boolean()));
         let history = server.spec.history(None, Some("SAFE-001"), 5).unwrap();
         assert_eq!(history[0].actor, "mcp");
         assert!(history[0].message.contains("from the chat"));

@@ -16,11 +16,22 @@ pub fn date(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// `YYYY-MM-DD HH:MM` in UTC.
+/// `YYYY-MM-DD HH:MM:SS` in UTC, for people (convention 6.5).
 pub fn stamp(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let of_day = secs.rem_euclid(86_400);
-    format!("{} {:02}:{:02}", date(ms), of_day / 3600, (of_day % 3600) / 60)
+    format!(
+        "{} {:02}:{:02}:{:02}",
+        date(ms),
+        of_day / 3600,
+        (of_day % 3600) / 60,
+        of_day % 60
+    )
+}
+
+/// RFC 3339 in UTC, `YYYY-MM-DDTHH:MM:SSZ`, for JSON (convention 6.5).
+pub fn rfc3339(ms: i64) -> String {
+    stamp(ms).replacen(' ', "T", 1) + "Z"
 }
 
 pub fn today() -> String {
@@ -61,7 +72,8 @@ mod tests {
     fn dates_are_utc_calendar_days() {
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(1_765_411_200_000), "2025-12-11");
-        assert_eq!(stamp(1_765_411_200_000 + 3_723_000), "2025-12-11 01:02");
+        assert_eq!(stamp(1_765_411_200_000 + 3_723_000), "2025-12-11 01:02:03");
+        assert_eq!(rfc3339(1_765_411_200_000 + 3_723_000), "2025-12-11T01:02:03Z");
         assert!(is_date("2026-12-11") && !is_date("2026-1-11"));
     }
 }

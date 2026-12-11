@@ -200,6 +200,8 @@ pub struct Spec {
     pub actor: String,
     /// May accept requirements and decisions and mark what the owner said.
     pub owner_powers: bool,
+    /// May push the spec repository. The CLI is the person and may.
+    pub push_power: bool,
     batch: String,
     message: String,
     changes: Vec<String>,
@@ -221,6 +223,7 @@ impl Spec {
             home,
             store,
             owner_powers: actor != "mcp",
+            push_power: actor != "mcp",
             actor: actor.to_string(),
             batch: String::new(),
             message: String::new(),
