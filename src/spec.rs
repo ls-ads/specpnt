@@ -1,0 +1,1654 @@
+//! Every operation on a spec. The CLI, the MCP server and the viewer all
+//! come here, so the rules hold whoever asks. (CORE-002)
+//!
+//! A change runs in one database transaction. In it, the journal is first
+//! brought up to date (revisions a `git pull` brought in are replayed), the
+//! operations validate and record their revisions, and the new revisions
+//! are appended to the journal. After it commits, the Markdown files are
+//! written again and, when the spec is a git repository with auto-commit
+//! on, the files specpnt owns are committed. (GIT-002)
+//!
+//! What only the spec's owner may do (accept a requirement, mark it as said
+//! by them, accept a decision) is refused to an agent unless the person
+//! started `specpnt mcp --allow-accept`. (SAFE-001)
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{
+    git,
+    home::{Home, META_DIR, Settings},
+    journal,
+    model::{self, *},
+    render,
+    store::{Revision, Store, random_tag},
+    time,
+};
+
+/// Everything in a spec at one moment, sorted for reading.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Snapshot {
+    pub project: Project,
+    pub areas: Vec<Area>,
+    pub requirements: Vec<Requirement>,
+    pub decisions: Vec<Decision>,
+    pub milestones: Vec<Milestone>,
+    pub documents: Vec<Document>,
+}
+
+impl Snapshot {
+    pub fn requirement(&self, id: &str) -> Option<&Requirement> {
+        self.requirements.iter().find(|r| r.id == id)
+    }
+
+    pub fn decision(&self, id: &str) -> Option<&Decision> {
+        self.decisions.iter().find(|d| d.id == id)
+    }
+
+    pub fn document(&self, slug: &str) -> Option<&Document> {
+        self.documents.iter().find(|d| d.slug == slug)
+    }
+
+    pub fn area(&self, code: &str) -> Option<&Area> {
+        self.areas.iter().find(|a| a.code == code)
+    }
+
+    pub fn milestone(&self, id: &str) -> Option<&Milestone> {
+        self.milestones.iter().find(|m| m.id == id)
+    }
+
+    /// Counts by status, in status order.
+    pub fn counts<'a>(requirements: impl Iterator<Item = &'a Requirement>) -> BTreeMap<&'static str, usize> {
+        let mut counts: BTreeMap<&'static str, usize> = Status::ALL.iter().map(|s| (s.name(), 0)).collect();
+        for r in requirements {
+            *counts.entry(r.status.name()).or_default() += 1;
+        }
+        counts
+    }
+}
+
+/// Which requirements to list.
+#[derive(Clone, Debug, Default)]
+pub struct Filter {
+    pub area: Option<String>,
+    pub status: Option<Status>,
+    /// Proposed or accepted: not yet built, not dropped.
+    pub open: bool,
+    pub milestone: Option<String>,
+    pub priority: Option<Priority>,
+    pub said: Option<bool>,
+    pub query: Option<String>,
+}
+
+impl Filter {
+    pub fn matches(&self, r: &Requirement) -> bool {
+        self.area.as_ref().is_none_or(|a| a.eq_ignore_ascii_case(&r.area))
+            && self.status.is_none_or(|s| s == r.status)
+            && (!self.open || matches!(r.status, Status::Proposed | Status::Accepted))
+            && self
+                .milestone
+                .as_ref()
+                .is_none_or(|m| m.eq_ignore_ascii_case(&r.milestone))
+            && self.priority.is_none_or(|p| p == r.priority)
+            && self.said.is_none_or(|s| s == r.said)
+            && self.query.as_ref().is_none_or(|q| {
+                let q = q.to_lowercase();
+                [&r.id, &r.statement, &r.why, &r.note, &r.reason]
+                    .iter()
+                    .any(|t| t.to_lowercase().contains(&q))
+            })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NewRequirement {
+    /// Keep an existing ID (when bringing a spec in); otherwise the next
+    /// free number in the area.
+    pub id: Option<String>,
+    pub area: String,
+    pub statement: String,
+    pub why: String,
+    pub priority: Option<Priority>,
+    pub milestone: String,
+    pub status: Option<Status>,
+    pub said: bool,
+    pub note: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RequirementEdit {
+    pub statement: Option<String>,
+    pub why: Option<String>,
+    pub priority: Option<Priority>,
+    pub milestone: Option<String>,
+    pub note: Option<String>,
+    pub said: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NewDecision {
+    pub id: Option<String>,
+    pub question: bool,
+    pub title: String,
+    pub body: String,
+    pub status: Option<DecisionStatus>,
+    pub date: Option<String>,
+    pub supersedes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MilestoneEdit {
+    pub title: Option<String>,
+    pub goal: Option<String>,
+    pub body: Option<String>,
+    pub status: Option<MilestoneStatus>,
+    pub position: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DocumentEdit {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    /// `Some(None)` takes it out of the read order.
+    pub position: Option<Option<i64>>,
+    pub when: Option<String>,
+}
+
+/// What a change did beyond the database.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Outcome {
+    pub revisions: Vec<String>,
+    pub changes: Vec<String>,
+    pub files: render::Report,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+impl Outcome {
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+pub struct InitOptions {
+    pub name: Option<String>,
+    pub owner: Option<String>,
+    /// The spec folder's name inside the project.
+    pub folder: String,
+    /// Make the spec folder its own git repository.
+    pub git: bool,
+    pub remote: Option<String>,
+    /// `OWNER/NAME`: create this private GitHub repository with `gh`.
+    pub create_remote: Option<String>,
+}
+
+pub struct Spec {
+    pub home: Home,
+    pub store: Store,
+    /// cli, mcp or tui: recorded with every revision.
+    pub actor: String,
+    /// May accept requirements and decisions and mark what the owner said.
+    pub owner_powers: bool,
+    batch: String,
+    message: String,
+    changes: Vec<String>,
+}
+
+const DECISIONS_INTRO: &str = "Append-only. A decision is never edited once accepted: a newer one supersedes it. \
+`Q-` entries are open questions.";
+const REQUIREMENTS_INTRO: &str = "One file per area. Read the file for the area being worked on.";
+
+impl Spec {
+    /// Open the spec at `home` and bring the database up to date with the
+    /// journal.
+    pub fn open(home: Home, actor: &str) -> Result<Spec> {
+        if !home.exists() {
+            bail!("{} is not a spec: run `specpnt init`", home.dir.display());
+        }
+        let store = Store::open(&home.db_path())?;
+        let mut spec = Spec {
+            home,
+            store,
+            owner_powers: actor != "mcp",
+            actor: actor.to_string(),
+            batch: String::new(),
+            message: String::new(),
+            changes: Vec::new(),
+        };
+        spec.refresh()?;
+        Ok(spec)
+    }
+
+    /// Create a spec in `project/<folder>` (or take over an existing spec
+    /// folder and its git repository, keeping its remote).
+    pub fn init(project: &Path, options: InitOptions) -> Result<(Spec, Value)> {
+        let dir = project.join(&options.folder);
+        let home = Home::at(&dir);
+        let mut report = serde_json::Map::new();
+        let existed = home.exists();
+        fs::create_dir_all(home.meta_dir()).with_context(|| format!("cannot create {}", home.meta_dir().display()))?;
+        fs::write(home.meta_dir().join(".gitignore"), "specpnt.sqlite3*\n")?;
+        if !home.settings_path().exists() {
+            home.save_settings(&Settings::default())?;
+        }
+        let was_git = home.is_git();
+        let want_git = options.git || options.remote.is_some() || options.create_remote.is_some() || was_git;
+        if want_git {
+            if !was_git {
+                git::init(&dir)?;
+                report.insert("git".into(), json!("created"));
+            } else {
+                report.insert("git".into(), json!("existing repository kept"));
+            }
+            let attributes = dir.join(".gitattributes");
+            let line = ".specpnt/journal.jsonl merge=union";
+            let mut text = fs::read_to_string(&attributes).unwrap_or_default();
+            if !text.lines().any(|l| l.trim() == line) {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(line);
+                text.push('\n');
+                fs::write(&attributes, text)?;
+            }
+            if project.join(".git").exists() && git::ignore_in_parent(project, &options.folder)? {
+                report.insert(
+                    "ignored".into(),
+                    json!(format!("added /{}/ to the project's .gitignore", options.folder)),
+                );
+            }
+            match git::remote_url(&dir) {
+                Some(url) => {
+                    report.insert("remote".into(), json!(url));
+                    if options.remote.is_some() || options.create_remote.is_some() {
+                        report.insert(
+                            "remote_note".into(),
+                            json!("the spec already has a remote; it is left as it is"),
+                        );
+                    }
+                }
+                None => {
+                    let url = match (&options.remote, &options.create_remote) {
+                        (Some(url), _) => Some(url.clone()),
+                        (None, Some(name)) => {
+                            let project_name = options.name.clone().unwrap_or_else(|| folder_name(project));
+                            Some(git::create_github_repo(
+                                name,
+                                &format!("Private specification for {project_name}"),
+                            )?)
+                        }
+                        (None, None) => None,
+                    };
+                    if let Some(url) = url {
+                        git::add_remote(&dir, &url)?;
+                        report.insert("remote".into(), json!(url));
+                    }
+                }
+            }
+        }
+        let mut spec = Spec::open(home, "cli")?;
+        let name = options.name.clone().unwrap_or_else(|| folder_name(project));
+        let ((), outcome) = spec.change("Start the spec with specpnt", |spec| {
+            if spec.store.get(PROJECT, PROJECT)?.is_none() || options.name.is_some() || options.owner.is_some() {
+                let current = spec.project()?;
+                spec.set_project(
+                    Some(if current.name.is_empty() || options.name.is_some() {
+                        name.clone()
+                    } else {
+                        current.name.clone()
+                    }),
+                    options.owner.clone(),
+                )?;
+            }
+            let defaults: [(&str, &str, &str, Option<i64>); 4] = [
+                (README, &name, "", None),
+                (DECISIONS, "Decisions", DECISIONS_INTRO, Some(2)),
+                (ROADMAP, "Roadmap", "", Some(3)),
+                (REQUIREMENTS, "Requirements", REQUIREMENTS_INTRO, Some(4)),
+            ];
+            for (slug, title, body, position) in defaults {
+                if spec.store.get(DOCUMENT, slug)?.is_none() {
+                    let body = if slug == README {
+                        format!(
+                            "The specification for {name}: the source of truth for what it does and why. \
+                             Code and tests record how."
+                        )
+                    } else {
+                        body.to_string()
+                    };
+                    spec.write_document(
+                        slug,
+                        DocumentEdit {
+                            title: Some(title.to_string()),
+                            body: Some(body),
+                            position: Some(position),
+                            when: None,
+                        },
+                        None,
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
+        report.insert("spec".into(), json!(spec.home.dir.display().to_string()));
+        report.insert("existed".into(), json!(existed));
+        report.insert("outcome".into(), outcome.to_json());
+        // A first commit even when nothing was new, so the spec's own files
+        // (settings, .gitattributes) are in the repository.
+        if spec.home.is_git()
+            && let Some(commit) = spec.commit_owned("Start the spec with specpnt")?
+        {
+            report.insert("commit".into(), json!(commit));
+        }
+        let unowned = spec.unowned_files()?;
+        if !unowned.is_empty() {
+            report.insert("unmanaged_files".into(), json!(unowned));
+        }
+        Ok((spec, Value::Object(report)))
+    }
+
+    /// Bring the database up to date with the journal. Cheap when nothing
+    /// outside this process touched the journal. Returns how many
+    /// revisions came in.
+    pub fn refresh(&mut self) -> Result<usize> {
+        self.store.begin()?;
+        let result = self.reconcile_locked().and_then(|n| {
+            self.flush_locked()?;
+            Ok(n)
+        });
+        match result {
+            Ok(n) => {
+                self.store.commit()?;
+                Ok(n)
+            }
+            Err(error) => {
+                self.store.rollback();
+                Err(error)
+            }
+        }
+    }
+
+    fn reconcile_locked(&self) -> Result<usize> {
+        let path = self.home.journal_path();
+        let signature = journal::signature(&path);
+        if self.store.meta("journal")?.as_deref() == Some(signature.as_str()) {
+            return Ok(0);
+        }
+        let lines = journal::read(&path)?;
+        let in_journal: HashSet<String> = lines.iter().map(|r| r.id.clone()).collect();
+        let mut external = Vec::new();
+        for revision in lines {
+            if !self.store.has_revision(&revision.id)? {
+                external.push(revision);
+            }
+        }
+        let count = external.len();
+        if count > 0 {
+            let mut all = self.store.all_revisions()?;
+            all.extend(external);
+            self.store.rebuild(all, |id| in_journal.contains(id))?;
+        } else {
+            let ids: Vec<String> = in_journal.into_iter().collect();
+            self.store.mark_journaled(&ids)?;
+        }
+        self.store.set_meta("journal", &signature)?;
+        Ok(count)
+    }
+
+    fn flush_locked(&self) -> Result<()> {
+        let pending = self.store.unjournaled()?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        journal::append(&self.home.journal_path(), &pending)?;
+        let ids: Vec<String> = pending.into_iter().map(|r| r.id).collect();
+        self.store.mark_journaled(&ids)?;
+        self.store
+            .set_meta("journal", &journal::signature(&self.home.journal_path()))?;
+        Ok(())
+    }
+
+    /// Run `f` as one change: all of it lands, or none of it. `message`
+    /// says why, and becomes the commit message.
+    pub fn change<T>(&mut self, message: &str, f: impl FnOnce(&mut Spec) -> Result<T>) -> Result<(T, Outcome)> {
+        self.batch = format!("{}-{}", time::now_ms(), random_tag());
+        self.message = message.trim().to_string();
+        self.changes.clear();
+        self.store.begin()?;
+        let result = self.reconcile_locked().and_then(|_| f(self)).and_then(|value| {
+            self.flush_locked()?;
+            Ok(value)
+        });
+        let value = match result {
+            Ok(value) => {
+                self.store.commit()?;
+                value
+            }
+            Err(error) => {
+                self.store.rollback();
+                return Err(error);
+            }
+        };
+        let revisions = self.store.batch(&self.batch)?;
+        let mut outcome = Outcome {
+            revisions: revisions.iter().map(|r| r.id.clone()).collect(),
+            changes: std::mem::take(&mut self.changes),
+            ..Outcome::default()
+        };
+        if !revisions.is_empty() {
+            self.publish(&mut outcome)?;
+        }
+        Ok((value, outcome))
+    }
+
+    /// Write the files and, when set to, commit them.
+    fn publish(&self, outcome: &mut Outcome) -> Result<()> {
+        outcome.files = self.render(false, false)?;
+        if self.home.is_git() && self.home.settings()?.auto_commit {
+            let message = commit_message(&self.message, &outcome.changes);
+            match self.commit_owned(&message) {
+                Ok(commit) => outcome.commit = commit,
+                Err(error) => outcome
+                    .notes
+                    .push(format!("the change is saved but was not committed: {error:#}")),
+            }
+        }
+        for path in &outcome.files.kept_edited {
+            outcome.notes.push(format!(
+                "{path} was edited by hand since specpnt wrote it, so specpnt left it: bring the edit in with \
+                 specpnt, then `specpnt render --force`"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Make the database exactly what the journal says, dropping anything
+    /// only the database had. For a journal that was reset on purpose.
+    pub fn rebuild_from_journal(&mut self) -> Result<usize> {
+        self.store.begin()?;
+        let result = (|| {
+            let lines = journal::read(&self.home.journal_path())?;
+            let count = lines.len();
+            self.store.rebuild(lines, |_| true)?;
+            self.store
+                .set_meta("journal", &journal::signature(&self.home.journal_path()))?;
+            Ok(count)
+        })();
+        match result {
+            Ok(count) => {
+                self.store.commit()?;
+                Ok(count)
+            }
+            Err(error) => {
+                self.store.rollback();
+                Err(error)
+            }
+        }
+    }
+
+    /// Append to the journal every revision the database has and it lacks.
+    pub fn restore_journal(&mut self) -> Result<usize> {
+        let lines = journal::read(&self.home.journal_path())?;
+        let present: HashSet<String> = lines.into_iter().map(|r| r.id).collect();
+        let missing: Vec<Revision> = self
+            .store
+            .all_revisions()?
+            .into_iter()
+            .filter(|r| !present.contains(&r.id))
+            .collect();
+        journal::append(&self.home.journal_path(), &missing)?;
+        self.refresh()?;
+        Ok(missing.len())
+    }
+
+    /// Write the Markdown files from the database.
+    pub fn render(&self, take_over: bool, force: bool) -> Result<render::Report> {
+        let snapshot = self.snapshot()?;
+        render::write(&self.home, &render::files(&snapshot), take_over, force)
+    }
+
+    /// The files specpnt keeps in the repository.
+    fn owned_paths(&self) -> Result<Vec<PathBuf>> {
+        let mut paths: Vec<PathBuf> = [
+            ".gitattributes",
+            ".specpnt/.gitignore",
+            ".specpnt/journal.jsonl",
+            ".specpnt/manifest.json",
+            ".specpnt/settings.json",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        let manifest = render::Manifest::load(&self.home)?;
+        paths.extend(manifest.files.keys().map(PathBuf::from));
+        paths.extend(manifest.removed.iter().map(PathBuf::from));
+        Ok(paths)
+    }
+
+    /// Commit the files specpnt owns, if any changed.
+    pub fn commit_owned(&self, message: &str) -> Result<Option<String>> {
+        if !self.home.is_git() {
+            bail!(
+                "{} is not a git repository: `specpnt install git` makes it one",
+                self.home.dir.display()
+            );
+        }
+        git::commit(&self.home.dir, &self.owned_paths()?, message)
+    }
+
+    /// Files in the spec folder that specpnt did not write.
+    pub fn unowned_files(&self) -> Result<Vec<String>> {
+        let manifest = render::Manifest::load(&self.home)?;
+        let mut found = Vec::new();
+        walk(&self.home.dir, &self.home.dir, &mut found)?;
+        found.retain(|path| {
+            !manifest.files.contains_key(path)
+                && !path.starts_with(META_DIR)
+                && path != ".gitattributes"
+                && path != ".gitignore"
+        });
+        found.sort();
+        Ok(found)
+    }
+
+    fn record(&mut self, kind: &str, key: &str, after: Option<Value>, description: String) -> Result<()> {
+        let message = if self.message.is_empty() {
+            description.clone()
+        } else {
+            format!("{description} — {}", self.message)
+        };
+        let revision = self.store.put(&self.actor, kind, key, after, &message, &self.batch)?;
+        if revision.is_some() {
+            self.changes.push(description);
+        }
+        Ok(())
+    }
+
+    fn save<T: Serialize>(&mut self, kind: &str, key: &str, item: &T, description: String) -> Result<()> {
+        self.record(kind, key, Some(serde_json::to_value(item)?), description)
+    }
+
+    fn owner_only(&self, what: &str) -> Result<()> {
+        if self.owner_powers {
+            Ok(())
+        } else {
+            bail!(
+                "{what} is the owner's call, and this MCP server was started without --allow-accept. Ask \
+                 them: they can do it at a terminal with `specpnt`, in the viewer, or by starting \
+                 `specpnt mcp --allow-accept`."
+            )
+        }
+    }
+
+    fn check_version(&self, kind: &str, key: &str, expect: Option<i64>) -> Result<()> {
+        if let Some(expect) = expect {
+            let version = self.store.get(kind, key)?.map_or(0, |(_, v)| v);
+            if version != expect {
+                bail!("{key} is at version {version}, not {expect}: someone changed it; read it again");
+            }
+        }
+        Ok(())
+    }
+
+    // ---- reading ----
+
+    pub fn project(&self) -> Result<Project> {
+        Ok(self
+            .store
+            .get_as::<Project>(PROJECT, PROJECT)?
+            .map(|(p, _)| p)
+            .unwrap_or_default())
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        let mut areas: Vec<Area> = self.store.all_as(AREA)?;
+        areas.sort_by(|a, b| (a.position, &a.code).cmp(&(b.position, &b.code)));
+        let mut requirements: Vec<Requirement> = self.store.all_as(REQUIREMENT)?;
+        requirements.sort_by_key(|r| {
+            let (area, number) = model::split_requirement_id(&r.id).unwrap_or_default();
+            (
+                areas.iter().position(|a| a.code == area).unwrap_or(usize::MAX),
+                area,
+                number,
+            )
+        });
+        let mut decisions: Vec<Decision> = self.store.all_as(DECISION)?;
+        decisions.sort_by_key(|d| model::split_decision_id(&d.id).unwrap_or(('Z', 0)));
+        let mut milestones: Vec<Milestone> = self.store.all_as(MILESTONE)?;
+        milestones.sort_by_key(|m| (m.position, m.id[1..].parse::<u32>().unwrap_or(0)));
+        let mut documents: Vec<Document> = self.store.all_as(DOCUMENT)?;
+        documents.sort_by(|a, b| {
+            (a.position.is_none(), a.position, &a.slug).cmp(&(b.position.is_none(), b.position, &b.slug))
+        });
+        Ok(Snapshot {
+            project: self.project()?,
+            areas,
+            requirements,
+            decisions,
+            milestones,
+            documents,
+        })
+    }
+
+    pub fn version(&self, kind: &str, key: &str) -> Result<i64> {
+        Ok(self.store.get(kind, key)?.map_or(0, |(_, v)| v))
+    }
+
+    pub fn requirement(&self, id: &str) -> Result<Requirement> {
+        let id = id.trim().to_ascii_uppercase();
+        self.store
+            .get_as::<Requirement>(REQUIREMENT, &id)?
+            .map(|(r, _)| r)
+            .ok_or_else(|| anyhow!("there is no requirement {id}"))
+    }
+
+    pub fn decision(&self, id: &str) -> Result<Decision> {
+        let id = id.trim().to_ascii_uppercase();
+        self.store
+            .get_as::<Decision>(DECISION, &id)?
+            .map(|(d, _)| d)
+            .ok_or_else(|| anyhow!("there is no decision {id}"))
+    }
+
+    pub fn milestone(&self, id: &str) -> Result<Milestone> {
+        let id = id.trim().to_ascii_uppercase();
+        self.store
+            .get_as::<Milestone>(MILESTONE, &id)?
+            .map(|(m, _)| m)
+            .ok_or_else(|| anyhow!("there is no milestone {id}"))
+    }
+
+    pub fn document(&self, slug: &str) -> Result<Document> {
+        self.store
+            .get_as::<Document>(DOCUMENT, slug.trim())?
+            .map(|(d, _)| d)
+            .ok_or_else(|| anyhow!("there is no document `{slug}`"))
+    }
+
+    pub fn area(&self, code: &str) -> Result<Area> {
+        let code = code.trim().to_ascii_uppercase();
+        self.store
+            .get_as::<Area>(AREA, &code)?
+            .map(|(a, _)| a)
+            .ok_or_else(|| anyhow!("there is no area {code}: add it first (`specpnt area add {code} --title ...`)"))
+    }
+
+    pub fn requirements(&self, filter: &Filter) -> Result<Vec<Requirement>> {
+        Ok(self
+            .snapshot()?
+            .requirements
+            .into_iter()
+            .filter(|r| filter.matches(r))
+            .collect())
+    }
+
+    pub fn history(&self, kind: Option<&str>, key: Option<&str>, limit: u32) -> Result<Vec<Revision>> {
+        self.store.revisions(kind, key, limit)
+    }
+
+    /// Everything that mentions `query`, by kind.
+    pub fn search(&self, query: &str) -> Result<Vec<Value>> {
+        let q = query.to_lowercase();
+        let snapshot = self.snapshot()?;
+        let hit = |texts: &[&str]| texts.iter().any(|t| t.to_lowercase().contains(&q));
+        let mut found = Vec::new();
+        for r in &snapshot.requirements {
+            if hit(&[&r.id, &r.statement, &r.why, &r.note, &r.reason]) {
+                found.push(json!({"kind": REQUIREMENT, "key": r.id, "title": r.statement, "status": r.status}));
+            }
+        }
+        for d in &snapshot.decisions {
+            if hit(&[&d.id, &d.title, &d.body]) {
+                found.push(json!({"kind": DECISION, "key": d.id, "title": d.title, "status": d.status}));
+            }
+        }
+        for m in &snapshot.milestones {
+            if hit(&[&m.id, &m.title, &m.goal, &m.body]) {
+                found.push(json!({"kind": MILESTONE, "key": m.id, "title": m.title, "status": m.status}));
+            }
+        }
+        for d in &snapshot.documents {
+            if hit(&[&d.slug, &d.title, &d.body]) {
+                let line = d
+                    .body
+                    .lines()
+                    .find(|l| l.to_lowercase().contains(&q))
+                    .unwrap_or_default();
+                found.push(json!({"kind": DOCUMENT, "key": d.slug, "title": d.title, "line": line}));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The whole spec at a glance: what to read first, where each part
+    /// stands, and the conventions.
+    pub fn overview(&self) -> Result<Value> {
+        let s = self.snapshot()?;
+        let areas: Vec<Value> = s
+            .areas
+            .iter()
+            .map(|a| {
+                json!({"code": a.code, "title": a.title,
+                       "counts": Snapshot::counts(s.requirements.iter().filter(|r| r.area == a.code))})
+            })
+            .collect();
+        let milestones: Vec<Value> = s
+            .milestones
+            .iter()
+            .map(|m| {
+                json!({"id": m.id, "title": m.title, "status": m.status, "goal": m.goal,
+                       "counts": Snapshot::counts(s.requirements.iter().filter(|r| r.milestone == m.id))})
+            })
+            .collect();
+        let read_order: Vec<Value> = s
+            .documents
+            .iter()
+            .filter(|d| d.position.is_some())
+            .map(|d| json!({"slug": d.slug, "title": d.title, "when": d.when, "file": render::path_of(&d.slug)}))
+            .collect();
+        let other_documents: Vec<&str> = s
+            .documents
+            .iter()
+            .filter(|d| d.position.is_none() && d.slug != README)
+            .map(|d| d.slug.as_str())
+            .collect();
+        let open_decisions: Vec<Value> = s
+            .decisions
+            .iter()
+            .filter(|d| matches!(d.status, DecisionStatus::Open | DecisionStatus::Proposed))
+            .map(|d| json!({"id": d.id, "title": d.title, "status": d.status}))
+            .collect();
+        Ok(json!({
+            "project": s.project,
+            "spec": self.home.dir.display().to_string(),
+            "git": self.home.is_git().then(|| json!({
+                "remote": git::remote_url(&self.home.dir), "branch": git::branch(&self.home.dir),
+            })),
+            "requirements": Snapshot::counts(s.requirements.iter()),
+            "areas": areas,
+            "milestones": milestones,
+            "current_milestone": s.milestones.iter().find(|m| m.status == MilestoneStatus::Current).map(|m| &m.id),
+            "open_decisions": open_decisions,
+            "read_order": read_order,
+            "other_documents": other_documents,
+            "conventions": render::conventions(&s.project),
+        }))
+    }
+
+    // ---- changing ----
+
+    pub fn set_project(&mut self, name: Option<String>, owner: Option<String>) -> Result<()> {
+        let mut project = self.project()?;
+        if let Some(name) = name {
+            project.name = one_line(&name);
+        }
+        if let Some(owner) = owner {
+            project.owner = one_line(&owner);
+        }
+        if project.name.is_empty() {
+            bail!("a project needs a name");
+        }
+        self.save(PROJECT, PROJECT, &project, "set the project".into())
+    }
+
+    pub fn add_area(&mut self, code: &str, title: &str, about: &str, position: Option<i64>) -> Result<Area> {
+        let code = code.trim().to_ascii_uppercase();
+        model::check_area_code(&code)?;
+        if self.store.get(AREA, &code)?.is_some() {
+            bail!("area {code} exists already");
+        }
+        if title.trim().is_empty() {
+            bail!("an area needs a title, such as \"the author's work, privacy and money\"");
+        }
+        let next = self.snapshot()?.areas.iter().map(|a| a.position).max().unwrap_or(0) + 1;
+        let area = Area {
+            code: code.clone(),
+            title: one_line(title),
+            about: about.trim().to_string(),
+            position: position.unwrap_or(next),
+        };
+        self.save(AREA, &code, &area, format!("add area {code}"))?;
+        Ok(area)
+    }
+
+    pub fn update_area(
+        &mut self,
+        code: &str,
+        title: Option<String>,
+        about: Option<String>,
+        position: Option<i64>,
+    ) -> Result<Area> {
+        let mut area = self.area(code)?;
+        if let Some(title) = title {
+            area.title = one_line(&title);
+        }
+        if let Some(about) = about {
+            area.about = about.trim().to_string();
+        }
+        if let Some(position) = position {
+            area.position = position;
+        }
+        let code = area.code.clone();
+        self.save(AREA, &code, &area, format!("edit area {code}"))?;
+        Ok(area)
+    }
+
+    fn next_number(&self, kind: &str, prefix: &str) -> Result<u32> {
+        // Every ID ever used, so one is never given twice, even after its
+        // item was reverted away.
+        let used = self.store.revisions(Some(kind), None, u32::MAX)?;
+        let max = used
+            .iter()
+            .filter_map(|r| {
+                r.key
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .and_then(|n| n.parse::<u32>().ok())
+            })
+            .max()
+            .unwrap_or(0);
+        Ok(max + 1)
+    }
+
+    fn check_milestone(&self, milestone: &str) -> Result<String> {
+        let milestone = milestone.trim().to_ascii_uppercase();
+        if !milestone.is_empty() && self.store.get(MILESTONE, &milestone)?.is_none() {
+            bail!("there is no milestone {milestone}: add it first (`specpnt milestone set {milestone} --title ...`)");
+        }
+        Ok(milestone)
+    }
+
+    pub fn add_requirement(&mut self, new: NewRequirement) -> Result<Requirement> {
+        let (area, id) = match &new.id {
+            Some(id) => {
+                let id = id.trim().to_ascii_uppercase();
+                let (area, _) = model::split_requirement_id(&id)?;
+                if !new.area.is_empty() && !new.area.eq_ignore_ascii_case(&area) {
+                    bail!("{id} is not in area {}", new.area);
+                }
+                if !self.store.revisions(Some(REQUIREMENT), Some(&id), 1)?.is_empty() {
+                    bail!("{id} is taken: an ID is never used twice");
+                }
+                (area, id)
+            }
+            None => {
+                let area = new.area.trim().to_ascii_uppercase();
+                let number = self.next_number(REQUIREMENT, &area)?;
+                (area.clone(), model::requirement_id(&area, number))
+            }
+        };
+        self.area(&area)?;
+        let statement = one_line(&new.statement);
+        if statement.is_empty() {
+            bail!("a requirement needs a statement: one testable sentence");
+        }
+        let status = new.status.unwrap_or_default();
+        match status {
+            Status::Accepted | Status::Built => {
+                self.owner_only(&format!("adding a requirement as {}", status.name()))?
+            }
+            Status::Dropped if new.reason.trim().is_empty() => bail!("a dropped requirement needs a reason"),
+            _ => {}
+        }
+        if new.said {
+            self.owner_only("marking a requirement as said by the owner")?;
+        }
+        let requirement = Requirement {
+            id: id.clone(),
+            area,
+            statement,
+            why: new.why.trim().to_string(),
+            status,
+            priority: new.priority.unwrap_or_default(),
+            milestone: self.check_milestone(&new.milestone)?,
+            said: new.said,
+            note: new.note.trim().to_string(),
+            reason: new.reason.trim().to_string(),
+            created: time::today(),
+        };
+        self.save(REQUIREMENT, &id, &requirement, format!("add {id}"))?;
+        Ok(requirement)
+    }
+
+    pub fn update_requirement(&mut self, id: &str, edit: RequirementEdit, expect: Option<i64>) -> Result<Requirement> {
+        let mut r = self.requirement(id)?;
+        self.check_version(REQUIREMENT, &r.id, expect)?;
+        let agreed = matches!(r.status, Status::Accepted | Status::Built);
+        let before = r.clone();
+        if let Some(statement) = edit.statement {
+            let statement = one_line(&statement);
+            if statement.is_empty() {
+                bail!("a requirement needs a statement");
+            }
+            r.statement = statement;
+        }
+        if let Some(why) = edit.why {
+            r.why = why.trim().to_string();
+        }
+        if let Some(priority) = edit.priority {
+            r.priority = priority;
+        }
+        if let Some(milestone) = edit.milestone {
+            r.milestone = self.check_milestone(&milestone)?;
+        }
+        if let Some(note) = edit.note {
+            r.note = note.trim().to_string();
+        }
+        if let Some(said) = edit.said {
+            if said && !r.said {
+                self.owner_only("marking a requirement as said by the owner")?;
+            }
+            r.said = said;
+        }
+        if agreed
+            && (r.statement != before.statement || r.priority != before.priority || r.milestone != before.milestone)
+        {
+            self.owner_only(&format!(
+                "changing what {} says, its priority or its milestone after it was {}",
+                r.id,
+                r.status.name()
+            ))?;
+        }
+        let key = r.id.clone();
+        self.save(REQUIREMENT, &key, &r, format!("edit {key}"))?;
+        Ok(r)
+    }
+
+    pub fn set_status(
+        &mut self,
+        id: &str,
+        status: Status,
+        note: Option<String>,
+        reason: Option<String>,
+    ) -> Result<Requirement> {
+        let mut r = self.requirement(id)?;
+        match status {
+            Status::Accepted if r.status != Status::Accepted => {
+                self.owner_only(&format!("accepting {}", r.id))?;
+            }
+            Status::Built if r.status == Status::Proposed => {
+                self.owner_only(&format!("marking {} built before it was accepted", r.id))?;
+            }
+            Status::Dropped if r.status != Status::Dropped => {
+                if reason.as_deref().unwrap_or("").trim().is_empty() {
+                    bail!("dropping {} needs a reason", r.id);
+                }
+                if r.status != Status::Proposed {
+                    self.owner_only(&format!("dropping {}, which was {}", r.id, r.status.name()))?;
+                }
+            }
+            Status::Proposed if r.status == Status::Dropped => {}
+            _ => {}
+        }
+        if status != Status::Dropped {
+            r.reason.clear();
+        }
+        if let Some(reason) = reason {
+            r.reason = reason.trim().to_string();
+        }
+        if let Some(note) = note {
+            r.note = note.trim().to_string();
+        }
+        let from = r.status;
+        r.status = status;
+        let key = r.id.clone();
+        let verb = match status {
+            Status::Proposed => "propose",
+            Status::Accepted => "accept",
+            Status::Built => "mark built",
+            Status::Dropped => "drop",
+        };
+        let description = if from == status {
+            format!("note on {key}")
+        } else {
+            format!("{verb} {key}")
+        };
+        self.save(REQUIREMENT, &key, &r, description)?;
+        Ok(r)
+    }
+
+    pub fn add_decision(&mut self, new: NewDecision) -> Result<Decision> {
+        let id = match &new.id {
+            Some(id) => {
+                let id = id.trim().to_ascii_uppercase();
+                model::split_decision_id(&id)?;
+                if !self.store.revisions(Some(DECISION), Some(&id), 1)?.is_empty() {
+                    bail!("{id} is taken: an ID is never used twice");
+                }
+                id
+            }
+            None => {
+                let prefix = if new.question { 'Q' } else { 'D' };
+                model::decision_id(prefix, self.next_number(DECISION, &prefix.to_string())?)
+            }
+        };
+        let status = new.status.unwrap_or(if id.starts_with('Q') {
+            DecisionStatus::Open
+        } else {
+            DecisionStatus::Proposed
+        });
+        if matches!(status, DecisionStatus::Accepted | DecisionStatus::Superseded) {
+            self.owner_only(&format!("recording {id} as {}", status.name()))?;
+        }
+        let title = one_line(&new.title);
+        if title.is_empty() {
+            bail!("a decision needs a title");
+        }
+        let date = new.date.unwrap_or_else(time::today);
+        if !time::is_date(&date) {
+            bail!("`{date}` is not a date: YYYY-MM-DD");
+        }
+        let supersedes: Vec<String> = new.supersedes.iter().map(|s| s.trim().to_ascii_uppercase()).collect();
+        for old in &supersedes {
+            let old_decision = self.decision(old)?;
+            if !old_decision.superseded_by.is_empty() && old_decision.superseded_by != id {
+                bail!("{old} is superseded by {} already", old_decision.superseded_by);
+            }
+        }
+        let decision = Decision {
+            id: id.clone(),
+            title,
+            body: new.body.trim().to_string(),
+            status,
+            date,
+            supersedes,
+            superseded_by: String::new(),
+        };
+        self.save(DECISION, &id, &decision, format!("add {id}"))?;
+        if status == DecisionStatus::Accepted {
+            self.supersede_for(&decision)?;
+        }
+        Ok(decision)
+    }
+
+    /// Mark what an accepted decision supersedes.
+    fn supersede_for(&mut self, decision: &Decision) -> Result<()> {
+        for old in &decision.supersedes {
+            let mut old_decision = self.decision(old)?;
+            old_decision.status = DecisionStatus::Superseded;
+            old_decision.superseded_by = decision.id.clone();
+            let key = old_decision.id.clone();
+            self.save(
+                DECISION,
+                &key,
+                &old_decision,
+                format!("{key} superseded by {}", decision.id),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn update_decision(
+        &mut self,
+        id: &str,
+        title: Option<String>,
+        body: Option<String>,
+        expect: Option<i64>,
+        force: bool,
+    ) -> Result<Decision> {
+        let mut d = self.decision(id)?;
+        self.check_version(DECISION, &d.id, expect)?;
+        if matches!(d.status, DecisionStatus::Accepted | DecisionStatus::Superseded) {
+            if !force {
+                bail!(
+                    "{} is {}: decisions are append-only once accepted. Add a new decision that supersedes it \
+                     (or, for a typo, the owner can pass --force)",
+                    d.id,
+                    d.status.name()
+                );
+            }
+            self.owner_only(&format!("editing {}, which is {}", d.id, d.status.name()))?;
+        }
+        if let Some(title) = title {
+            d.title = one_line(&title);
+        }
+        if let Some(body) = body {
+            d.body = body.trim().to_string();
+        }
+        let key = d.id.clone();
+        self.save(DECISION, &key, &d, format!("edit {key}"))?;
+        Ok(d)
+    }
+
+    pub fn set_decision_status(&mut self, id: &str, status: DecisionStatus) -> Result<Decision> {
+        let mut d = self.decision(id)?;
+        match (d.status, status) {
+            (from, to) if from == to => return Ok(d),
+            (_, DecisionStatus::Superseded) => {
+                bail!("a decision is superseded by adding the one that replaces it, with supersedes")
+            }
+            (DecisionStatus::Accepted | DecisionStatus::Superseded, _) => {
+                bail!("{} is {}: add a new decision instead", d.id, d.status.name())
+            }
+            (_, DecisionStatus::Accepted) => self.owner_only(&format!("accepting {}", d.id))?,
+            _ => {}
+        }
+        d.status = status;
+        let key = d.id.clone();
+        let verb = if status == DecisionStatus::Accepted {
+            "accept"
+        } else {
+            status.name()
+        };
+        self.save(DECISION, &key, &d, format!("{verb} {key}"))?;
+        if status == DecisionStatus::Accepted {
+            self.supersede_for(&d)?;
+        }
+        Ok(d)
+    }
+
+    pub fn set_milestone(&mut self, id: &str, edit: MilestoneEdit) -> Result<Milestone> {
+        let id = id.trim().to_ascii_uppercase();
+        model::check_milestone_id(&id)?;
+        let existing = self.store.get_as::<Milestone>(MILESTONE, &id)?.map(|(m, _)| m);
+        let creating = existing.is_none();
+        let mut m = match existing {
+            Some(m) => m,
+            None => {
+                let next = self
+                    .snapshot()?
+                    .milestones
+                    .iter()
+                    .map(|m| m.position)
+                    .max()
+                    .unwrap_or(-1)
+                    + 1;
+                Milestone {
+                    id: id.clone(),
+                    position: next,
+                    ..Milestone::default()
+                }
+            }
+        };
+        if let Some(title) = edit.title {
+            m.title = one_line(&title);
+        }
+        if let Some(goal) = edit.goal {
+            m.goal = goal.trim().to_string();
+        }
+        if let Some(body) = edit.body {
+            m.body = body.trim().to_string();
+        }
+        if let Some(status) = edit.status {
+            m.status = status;
+        }
+        if let Some(position) = edit.position {
+            m.position = position;
+        }
+        if m.title.is_empty() {
+            bail!("milestone {id} needs a title");
+        }
+        let verb = if creating { "add" } else { "edit" };
+        self.save(MILESTONE, &id, &m, format!("{verb} milestone {id}"))?;
+        Ok(m)
+    }
+
+    pub fn write_document(&mut self, slug: &str, edit: DocumentEdit, expect: Option<i64>) -> Result<Document> {
+        let slug = slug.trim().trim_end_matches(".md").to_string();
+        model::check_slug(&slug)?;
+        self.check_version(DOCUMENT, &slug, expect)?;
+        let existing = self.store.get_as::<Document>(DOCUMENT, &slug)?.map(|(d, _)| d);
+        let creating = existing.is_none();
+        let mut d = existing.unwrap_or_else(|| Document {
+            slug: slug.clone(),
+            ..Document::default()
+        });
+        if let Some(title) = edit.title {
+            d.title = one_line(&title);
+        }
+        if let Some(body) = edit.body {
+            d.body = strip_title(&body, &d.title).trim_end().to_string();
+            while d.body.starts_with('\n') {
+                d.body.remove(0);
+            }
+        }
+        if let Some(position) = edit.position {
+            d.position = position;
+        }
+        if let Some(when) = edit.when {
+            d.when = one_line(&when);
+        }
+        if d.title.is_empty() {
+            bail!("document `{slug}` needs a title");
+        }
+        let verb = if creating { "add" } else { "edit" };
+        self.save(DOCUMENT, &slug, &d, format!("{verb} {}", render::path_of(&slug)))?;
+        Ok(d)
+    }
+
+    pub fn delete_document(&mut self, slug: &str) -> Result<()> {
+        let d = self.document(slug)?;
+        if BUILT_IN_DOCUMENTS.contains(&d.slug.as_str()) {
+            bail!("`{}` is part of every spec and cannot be deleted", d.slug);
+        }
+        self.record(DOCUMENT, &d.slug, None, format!("delete {}", render::path_of(&d.slug)))
+    }
+
+    /// Put an item back as it was before `revision`, as a new revision.
+    pub fn revert(&mut self, revision: &str) -> Result<Revision> {
+        let r = self.store.revision(revision)?;
+        let current = self.store.get(&r.kind, &r.key)?.map_or(Value::Null, |(v, _)| v);
+        if current != r.after {
+            bail!(
+                "{} has changed since revision {}: revert its later revisions first, newest first",
+                r.key,
+                r.id
+            );
+        }
+        let target = r.before.clone();
+        let became = |field: &str, value: &str| {
+            target.get(field).and_then(Value::as_str) == Some(value)
+                && current.get(field).and_then(Value::as_str) != Some(value)
+        };
+        if (r.kind == REQUIREMENT || r.kind == DECISION) && became("status", "accepted")
+            || r.kind == REQUIREMENT
+                && target.get("said") == Some(&Value::Bool(true))
+                && current.get("said") != Some(&Value::Bool(true))
+        {
+            self.owner_only(&format!("a revert that makes {} accepted or said", r.key))?;
+        }
+        if target.is_null() {
+            match r.kind.as_str() {
+                DOCUMENT if BUILT_IN_DOCUMENTS.contains(&r.key.as_str()) => {
+                    bail!("`{}` is part of every spec and cannot be removed", r.key)
+                }
+                AREA if self.snapshot()?.requirements.iter().any(|q| q.area == r.key) => {
+                    bail!("area {} has requirements, so it stays", r.key)
+                }
+                MILESTONE if self.snapshot()?.requirements.iter().any(|q| q.milestone == r.key) => {
+                    bail!("milestone {} has requirements, so it stays", r.key)
+                }
+                PROJECT => bail!("the project stays"),
+                _ => {}
+            }
+        }
+        let after = (!target.is_null()).then_some(target);
+        self.record(
+            &r.kind,
+            &r.key,
+            after,
+            format!("revert {} ({} {})", short(&r.id), r.op, r.key),
+        )?;
+        Ok(r)
+    }
+}
+
+/// The commit message for a change: the person's reason when they gave
+/// one, else what changed.
+pub fn commit_message(message: &str, changes: &[String]) -> String {
+    let mut unique: Vec<&String> = Vec::new();
+    for change in changes {
+        if !unique.contains(&change) {
+            unique.push(change);
+        }
+    }
+    let subject = if !message.is_empty() {
+        message.lines().next().unwrap_or_default().to_string()
+    } else {
+        match unique.as_slice() {
+            [] => "Update the spec".to_string(),
+            [one] => capitalize(one),
+            [first, second] => capitalize(&format!("{first}; {second}")),
+            [first, rest @ ..] => capitalize(&format!("{first} and {} more", rest.len())),
+        }
+    };
+    let mut text = subject;
+    if unique.len() > 1 || (!message.is_empty() && !unique.is_empty()) {
+        text.push_str("\n\n");
+        if message.lines().count() > 1 {
+            text.push_str(message.split_once('\n').map_or("", |(_, rest)| rest).trim());
+            text.push_str("\n\n");
+        }
+        for change in unique {
+            text.push_str("- ");
+            text.push_str(change);
+            text.push('\n');
+        }
+    }
+    text.push_str("\n\nMade with specpnt.");
+    text.trim_start().to_string()
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default()
+}
+
+/// Collapse whitespace, newlines included: a statement or title is one line.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A document's body without a first `# Title` heading that repeats the
+/// title, since specpnt writes the heading itself.
+fn strip_title<'a>(body: &'a str, title: &str) -> &'a str {
+    let trimmed = body.trim_start_matches(['\n', '\r']);
+    if let Some(first) = trimmed.lines().next()
+        && let Some(heading) = first.strip_prefix("# ")
+        && (title.is_empty() || heading.trim().eq_ignore_ascii_case(title.trim()))
+    {
+        return trimmed[first.len()..].trim_start_matches(['\r', '\n']);
+    }
+    body
+}
+
+pub fn short(id: &str) -> &str {
+    &id[..id.len().min(18)]
+}
+
+fn folder_name(dir: &Path) -> String {
+    dir.canonicalize()
+        .ok()
+        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "project".into())
+}
+
+fn walk(root: &Path, dir: &Path, found: &mut Vec<String>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            walk(root, &path, found)?;
+        } else if let Ok(relative) = path.strip_prefix(root) {
+            found.push(relative.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn temp_project() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("specpnt-test-{}", random_tag()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    pub fn new_spec(project: &Path) -> Spec {
+        Spec::init(
+            project,
+            InitOptions {
+                name: Some("demo".into()),
+                owner: Some("Andrew".into()),
+                folder: "spec".into(),
+                git: false,
+                remote: None,
+                create_remote: None,
+            },
+        )
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn requirements_get_permanent_ids_and_the_owner_decides() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.set_milestone(
+                "M0",
+                MilestoneEdit {
+                    title: Some("First".into()),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let (r, outcome) = spec
+            .change("", |s| {
+                s.add_requirement(NewRequirement {
+                    area: "safe".into(),
+                    statement: "Nothing   is\nlost.".into(),
+                    milestone: "m0".into(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            (r.id.as_str(), r.statement.as_str(), r.milestone.as_str()),
+            ("SAFE-001", "Nothing is lost.", "M0")
+        );
+        assert_eq!(outcome.changes, vec!["add SAFE-001"]);
+        assert!(project.join("spec/requirements/safe.md").exists());
+
+        // An agent cannot accept, but can propose and edit notes.
+        spec.actor = "mcp".into();
+        spec.owner_powers = false;
+        let refused = spec.change("", |s| s.set_status("SAFE-001", Status::Accepted, None, None));
+        assert!(format!("{:#}", refused.unwrap_err()).contains("owner's call"));
+        assert!(
+            spec.change("", |s| s.add_requirement(NewRequirement {
+                area: "SAFE".into(),
+                statement: "x".into(),
+                said: true,
+                ..Default::default()
+            }))
+            .is_err()
+        );
+        // Nothing of a refused change lands.
+        assert_eq!(spec.requirement("SAFE-001").unwrap().status, Status::Proposed);
+
+        spec.actor = "cli".into();
+        spec.owner_powers = true;
+        spec.change("Andrew agreed", |s| {
+            s.set_status("SAFE-001", Status::Accepted, None, None)
+        })
+        .unwrap();
+        spec.actor = "mcp".into();
+        spec.owner_powers = false;
+        assert!(
+            spec.change("", |s| s.update_requirement(
+                "SAFE-001",
+                RequirementEdit {
+                    statement: Some("Changed.".into()),
+                    ..Default::default()
+                },
+                None
+            ))
+            .is_err()
+        );
+        spec.change("", |s| {
+            s.set_status("SAFE-001", Status::Built, Some("tests/x.rs".into()), None)
+        })
+        .unwrap();
+        assert!(
+            spec.change("", |s| s.set_status("SAFE-001", Status::Dropped, None, None))
+                .is_err()
+        );
+
+        // A reverted ID is never given again.
+        spec.owner_powers = true;
+        let (r2, _) = spec
+            .change("", |s| {
+                s.add_requirement(NewRequirement {
+                    area: "SAFE".into(),
+                    statement: "Two.".into(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        let create = spec.history(Some(REQUIREMENT), Some(&r2.id), 1).unwrap().remove(0);
+        spec.change("", |s| s.revert(&create.id)).unwrap();
+        assert!(spec.requirement("SAFE-002").is_err());
+        let (r3, _) = spec
+            .change("", |s| {
+                s.add_requirement(NewRequirement {
+                    area: "SAFE".into(),
+                    statement: "Three.".into(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(r3.id, "SAFE-003");
+        fs::remove_dir_all(project).ok();
+    }
+
+    #[test]
+    fn accepted_decisions_are_superseded_not_edited() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let (d1, _) = spec
+            .change("", |s| {
+                s.add_decision(NewDecision {
+                    title: "Use Rust".into(),
+                    status: Some(DecisionStatus::Accepted),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        assert!(
+            spec.change("", |s| s.update_decision(
+                &d1.id,
+                Some("Use Go".into()),
+                None,
+                None,
+                false
+            ))
+            .is_err()
+        );
+        let (d2, _) = spec
+            .change("", |s| {
+                s.add_decision(NewDecision {
+                    title: "Use Go".into(),
+                    supersedes: vec!["D-001".into()],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(spec.decision("D-001").unwrap().status, DecisionStatus::Accepted);
+        spec.change("", |s| s.set_decision_status(&d2.id, DecisionStatus::Accepted))
+            .unwrap();
+        let old = spec.decision("D-001").unwrap();
+        assert_eq!(
+            (old.status, old.superseded_by.as_str()),
+            (DecisionStatus::Superseded, "D-002")
+        );
+        let (q, _) = spec
+            .change("", |s| {
+                s.add_decision(NewDecision {
+                    title: "Which DB?".into(),
+                    question: true,
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        assert_eq!((q.id.as_str(), q.status), ("Q-001", DecisionStatus::Open));
+        fs::remove_dir_all(project).ok();
+    }
+
+    #[test]
+    fn a_fresh_database_is_rebuilt_from_the_journal() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        spec.change("", |s| {
+            s.add_area("CORE", "the core", "", None)?;
+            s.add_requirement(NewRequirement {
+                area: "CORE".into(),
+                statement: "One.".into(),
+                ..Default::default()
+            })?;
+            s.add_requirement(NewRequirement {
+                area: "CORE".into(),
+                statement: "Two.".into(),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        let before = spec.snapshot().unwrap();
+        let revisions = spec.history(None, None, 1000).unwrap().len();
+        drop(spec);
+        // As on a fresh clone: no database, only the committed journal.
+        for suffix in ["", "-wal", "-shm"] {
+            fs::remove_file(format!(
+                "{}{suffix}",
+                Home::at(project.join("spec")).db_path().display()
+            ))
+            .ok();
+        }
+        let spec = Spec::open(Home::at(project.join("spec")), "cli").unwrap();
+        assert_eq!(spec.history(None, None, 1000).unwrap().len(), revisions);
+        assert_eq!(
+            serde_json::to_value(spec.snapshot().unwrap()).unwrap(),
+            serde_json::to_value(before).unwrap()
+        );
+        assert_eq!(spec.version(REQUIREMENT, "CORE-002").unwrap(), 1);
+        fs::remove_dir_all(project).ok();
+    }
+
+    #[test]
+    fn revisions_made_elsewhere_are_taken_in() {
+        let project = temp_project();
+        let mut one = new_spec(&project);
+        one.change("", |s| s.add_area("CORE", "the core", "", None).map(|_| ()))
+            .unwrap();
+        // A second machine: a copy of the journal, its own database.
+        let other = temp_project();
+        fs::create_dir_all(other.join("spec/.specpnt")).unwrap();
+        fs::copy(
+            project.join("spec/.specpnt/journal.jsonl"),
+            other.join("spec/.specpnt/journal.jsonl"),
+        )
+        .unwrap();
+        let mut two = Spec::open(Home::at(other.join("spec")), "cli").unwrap();
+        two.change("", |s| {
+            s.add_requirement(NewRequirement {
+                area: "CORE".into(),
+                statement: "From two.".into(),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        one.change("", |s| s.add_area("NAV", "keys", "", None).map(|_| ()))
+            .unwrap();
+        // git merges the journals with the union driver: both sets of lines.
+        let mine = fs::read_to_string(project.join("spec/.specpnt/journal.jsonl")).unwrap();
+        let theirs = fs::read_to_string(other.join("spec/.specpnt/journal.jsonl")).unwrap();
+        let mut merged: Vec<&str> = mine.lines().collect();
+        for line in theirs.lines() {
+            if !merged.contains(&line) {
+                merged.push(line);
+            }
+        }
+        fs::write(project.join("spec/.specpnt/journal.jsonl"), merged.join("\n") + "\n").unwrap();
+        assert_eq!(one.refresh().unwrap(), 1);
+        assert_eq!(one.requirement("CORE-001").unwrap().statement, "From two.");
+        assert!(one.area("NAV").is_ok());
+        fs::remove_dir_all(project).ok();
+        fs::remove_dir_all(other).ok();
+    }
+
+    #[test]
+    fn commit_messages_say_why_or_what() {
+        assert!(commit_message("", &["add SAFE-001".into()]).starts_with("Add SAFE-001\n"));
+        let both = commit_message("Andrew's review", &["accept SAFE-001".into(), "accept SAFE-002".into()]);
+        assert!(both.starts_with("Andrew's review\n\n- accept SAFE-001\n- accept SAFE-002"));
+        assert!(commit_message("", &["a".into(), "b".into(), "c".into()]).starts_with("A and 2 more"));
+    }
+
+    #[test]
+    fn a_title_heading_is_not_kept_twice() {
+        assert_eq!(strip_title("# Vision\n\nBody", "Vision"), "Body");
+        assert_eq!(strip_title("# Other\n\nBody", "Vision"), "# Other\n\nBody");
+    }
+}

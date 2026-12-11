@@ -1,0 +1,171 @@
+//! The binary against real git: a spec is made, changed, committed, cloned
+//! elsewhere and rebuilt from what was committed.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let path = std::env::temp_dir().join(format!("specpnt-cli-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Folder(path)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn specpnt(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(dir)
+        .env_remove("SPECPNT_SPEC")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "specpnt {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git").current_dir(dir).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn identity(dir: &Path) {
+    git(dir, &["config", "user.email", "test@example.com"]);
+    git(dir, &["config", "user.name", "Test"]);
+}
+
+#[test]
+fn a_spec_is_committed_as_it_changes_and_a_clone_rebuilds_it() {
+    let root = Folder::new("clone");
+    let project = root.0.join("project");
+    fs::create_dir_all(&project).unwrap();
+    git(&project, &["init", "-q"]);
+    // An existing spec repository with a file of the person's own, as the
+    // datapnt projects have: it is kept, and so is its remote.
+    let spec = project.join("spec");
+    fs::create_dir_all(spec.join("evidence")).unwrap();
+    git(&spec, &["init", "-q", "-b", "main"]);
+    identity(&spec);
+    git(&spec, &["remote", "add", "origin", "https://example.com/spec.git"]);
+    fs::write(spec.join("evidence/run.log"), "measured\n").unwrap();
+    fs::write(spec.join("decisions.md"), "# Hand-written decisions\n").unwrap();
+
+    let init = specpnt(&project, &["init", "--owner", "Andrew", "--json"]);
+    assert!(init.contains("https://example.com/spec.git"), "{init}");
+    assert!(
+        fs::read_to_string(project.join(".gitignore"))
+            .unwrap()
+            .contains("/spec/")
+    );
+
+    let ops = r#"[
+        {"op": "add_area", "code": "SAFE", "title": "safety"},
+        {"op": "set_milestone", "id": "M0", "title": "First", "status": "current"},
+        {"op": "add_requirement", "id": "SAFE-004", "area": "SAFE", "statement": "Kept.", "status": "built",
+         "milestone": "M0", "note": "tests/x.rs", "said": true},
+        {"op": "add_decision", "id": "D-002", "title": "Rust", "status": "accepted", "date": "2026-11-25"}
+    ]"#;
+    fs::write(root.0.join("load.json"), ops).unwrap();
+    specpnt(
+        &project,
+        &[
+            "apply",
+            root.0.join("load.json").to_str().unwrap(),
+            "-m",
+            "Bring the spec in",
+        ],
+    );
+    let added = specpnt(&project, &["req", "add", "SAFE", "Next one.", "--milestone", "M0"]);
+    assert!(added.contains("SAFE-005"), "{added}");
+
+    // The person's files are untouched until taken over.
+    assert_eq!(fs::read_to_string(spec.join("evidence/run.log")).unwrap(), "measured\n");
+    assert_eq!(
+        fs::read_to_string(spec.join("decisions.md")).unwrap(),
+        "# Hand-written decisions\n"
+    );
+    specpnt(&project, &["render", "--take-over"]);
+    assert!(
+        fs::read_to_string(spec.join("decisions.md"))
+            .unwrap()
+            .contains("## D-002 — Rust")
+    );
+
+    let log = git(&spec, &["log", "--format=%s"]);
+    assert!(
+        log.contains("Bring the spec in") && log.contains("Add SAFE-005"),
+        "{log}"
+    );
+    let tracked = git(&spec, &["ls-files"]);
+    assert!(
+        tracked.contains(".specpnt/journal.jsonl") && !tracked.contains("sqlite3"),
+        "{tracked}"
+    );
+    assert!(!tracked.contains("evidence/run.log"));
+
+    // Another machine: only what git holds.
+    let other = root.0.join("other");
+    fs::create_dir_all(&other).unwrap();
+    git(&other, &["clone", "-q", spec.to_str().unwrap(), "spec"]);
+    identity(&other.join("spec"));
+    let listed = specpnt(&other, &["req", "list"]);
+    assert!(listed.contains("SAFE-004") && listed.contains("SAFE-005"), "{listed}");
+    let shown = specpnt(&other, &["show", "SAFE-004"]);
+    assert!(shown.contains("[said]") && shown.contains("built"), "{shown}");
+
+    // A change there comes back here with a pull.
+    specpnt(&other, &["drop", "SAFE-005", "--reason", "not needed"]);
+    git(&spec, &["pull", "-q", other.join("spec").to_str().unwrap(), "main"]);
+    let back = specpnt(&project, &["req", "list", "--status", "dropped"]);
+    assert!(back.contains("SAFE-005"), "{back}");
+    // No errors (warnings are fine): `check` exits 0.
+    specpnt(&project, &["check"]);
+}
+
+#[test]
+fn the_mcp_server_answers_on_stdio() {
+    let root = Folder::new("mcp");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    specpnt(&root.0, &["area", "add", "CORE", "--title", "the core"]);
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_requirement","arguments":{"area":"CORE","statement":"One."}}}"#,
+        "\n"
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(&root.0)
+        .args(["mcp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(text.contains("CORE-001"), "{text}");
+    let history = specpnt(&root.0, &["log", "CORE-001"]);
+    assert!(history.contains("mcp"), "{history}");
+}

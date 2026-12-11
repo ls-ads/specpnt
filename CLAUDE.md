@@ -1,0 +1,32 @@
+# specpnt
+
+## Before working
+
+Requirements live in `spec/`, a separate private repository that is ignored by
+this one and kept by specpnt itself. If `spec/` exists, run `specpnt overview`
+(or `cargo run -- overview`) and read the documents in its read order,
+starting with `spec/README.md`. If it does not exist, stop and ask — do not
+guess at requirements.
+
+## Rules
+
+- Change the spec only through specpnt (CLI, MCP or viewer), never by editing
+  files in `spec/`: they are written from its database. New requirements are
+  `proposed`; only Andrew accepts. Mark one `built` only with a note citing the
+  test that proves it.
+- Never copy text from `spec/` into this repository, commit messages, issues,
+  or pull requests. Citing a requirement ID (e.g. `GIT-002`) is fine.
+- Commits are authored as `andrew@datapnt.com` (set in local git config for
+  both this repo and `spec/`). Check `git config user.email` before the first
+  commit in a fresh clone.
+- Adding a dependency requires a written justification in the spec first.
+- Code is written to be read by a person: small modules, plain names, comments
+  that explain why.
+- Stage named files only; never `git add -A` or `git add .`.
+
+## Commands
+
+- `cargo test` — all tests. `tests/cli.rs` runs the binary against real git.
+- `cargo fmt && cargo clippy --all-targets -- -D warnings` — must be clean
+  before committing; CI enforces both on Linux, macOS, and Windows.
+- `src/lib.rs` describes the module layout.

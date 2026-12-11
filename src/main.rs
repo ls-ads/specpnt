@@ -1,0 +1,1401 @@
+use std::{
+    fs,
+    io::{self, IsTerminal, Read},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use serde_json::{Map, Value, json};
+
+use specpnt::{
+    check, git,
+    home::Home,
+    install, mcp, model,
+    render::{self, path_of},
+    spec::{self, InitOptions, Spec},
+    tools, tui,
+};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Specifications as data: requirements, decisions, milestones and documents, versioned in SQLite and \
+             committed to the spec's private git repository.",
+    after_help = "With no command, opens the viewer. The spec is found from the current folder: `spec/` here or \
+                  in a folder above, or the folder itself when inside it."
+)]
+struct Args {
+    /// The spec folder (default: found from the current folder; or SPECPNT_SPEC).
+    #[arg(long, global = true)]
+    spec: Option<PathBuf>,
+    /// Print JSON instead of text.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Why: recorded with each revision and used as the commit message.
+    #[arg(long, short, global = true)]
+    message: Option<String>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Open the viewer (the default).
+    View,
+    /// Create a spec in a project (or take over its existing spec/ folder and git repository).
+    Init {
+        /// The project folder (default: the current one).
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// The project's name (default: the folder's name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Who accepts requirements, as the spec should name them.
+        #[arg(long)]
+        owner: Option<String>,
+        /// The spec folder's name inside the project.
+        #[arg(long, default_value = "spec")]
+        folder: String,
+        /// Make the spec folder its own git repository, ignored by the project's.
+        #[arg(long)]
+        git: bool,
+        /// The spec repository's remote URL (kept if one is set already).
+        #[arg(long)]
+        remote: Option<String>,
+        /// Create a private GitHub repository OWNER/NAME with gh and use it as the remote.
+        #[arg(long, value_name = "OWNER/NAME")]
+        create_remote: Option<String>,
+    },
+    /// Add git to an existing spec, or print setup for an agent harness.
+    Install {
+        /// git, mcp-claude-code, mcp-opencode or claude-md.
+        target: String,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long, value_name = "OWNER/NAME")]
+        create_remote: Option<String>,
+    },
+    /// The spec at a glance: read order, counts, open decisions, conventions.
+    Overview,
+    /// Where the spec is, its git state, and whether its files match the database.
+    Status,
+    /// Requirements.
+    #[command(subcommand, visible_alias = "req")]
+    Requirement(RequirementCommand),
+    /// Show any item: a requirement, decision, milestone, area or document.
+    Show { key: String },
+    /// Accept requirements (the owner's call).
+    Accept {
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Mark requirements built, citing what proves it.
+    Built {
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Put requirements back to proposed.
+    Propose {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Drop requirements, with a reason. They stay, and their IDs are never reused.
+    Drop {
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[arg(long, required = true)]
+        reason: String,
+    },
+    /// Requirement areas.
+    #[command(subcommand)]
+    Area(AreaCommand),
+    /// Decisions and open questions.
+    #[command(subcommand, visible_alias = "dec")]
+    Decision(DecisionCommand),
+    /// Milestones.
+    #[command(subcommand, visible_alias = "ms")]
+    Milestone(MilestoneCommand),
+    /// Documents: vision, architecture, built records ...
+    #[command(subcommand)]
+    Doc(DocCommand),
+    /// Set the project's name or owner.
+    Project {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+    },
+    /// Revisions, newest first, of everything or of one item.
+    Log {
+        key: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+    /// Put an item back as it was before a revision.
+    Revert { revision: String },
+    /// Find text anywhere in the spec.
+    Search { query: String },
+    /// What is inconsistent in the spec. Exits 1 when there are errors.
+    Check,
+    /// Run a JSON list of operations as one change: [{"op": "add_requirement", ...}, ...]. `-` reads stdin.
+    Apply { file: PathBuf },
+    /// The operations `apply` and the MCP server take, with their arguments.
+    Tools,
+    /// The whole spec as JSON.
+    Export,
+    /// Write the Markdown files from the database.
+    Render {
+        /// Replace files that exist but were not written by specpnt.
+        #[arg(long)]
+        take_over: bool,
+        /// Also replace files edited by hand since specpnt wrote them.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Commit the spec's files now (and push with --push).
+    Sync {
+        #[arg(long)]
+        push: bool,
+    },
+    /// Rebuild the database from the journal, dropping what only the database had.
+    Rebuild {
+        /// Instead, write revisions only the database has back into the journal.
+        #[arg(long)]
+        to_journal: bool,
+    },
+    /// Show or change the spec's settings.
+    Settings {
+        /// Commit after every change: on or off.
+        #[arg(long)]
+        auto_commit: Option<String>,
+    },
+    /// Serve MCP on stdio for an agent harness.
+    Mcp {
+        /// Let the agent accept requirements and decisions and mark what the owner said.
+        #[arg(long)]
+        allow_accept: bool,
+        /// Let the agent push the spec repository.
+        #[arg(long)]
+        allow_push: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RequirementCommand {
+    /// List requirements.
+    List {
+        #[arg(long)]
+        area: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        /// Only proposed or accepted.
+        #[arg(long)]
+        open: bool,
+        #[arg(long)]
+        milestone: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        /// Only the owner's own words.
+        #[arg(long)]
+        said: bool,
+        #[arg(long, short)]
+        query: Option<String>,
+    },
+    /// Add a requirement: one testable sentence. Prints its new ID.
+    Add {
+        area: String,
+        statement: String,
+        #[arg(long)]
+        why: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long)]
+        milestone: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        /// The owner said this in their own words.
+        #[arg(long)]
+        said: bool,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        /// Keep this ID instead of taking the next one.
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Change a requirement.
+    Edit {
+        id: String,
+        #[arg(long)]
+        statement: Option<String>,
+        #[arg(long)]
+        why: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long)]
+        milestone: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        said: Option<bool>,
+        #[arg(long)]
+        expect_version: Option<i64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AreaCommand {
+    List,
+    Add {
+        code: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        about: Option<String>,
+        #[arg(long)]
+        position: Option<i64>,
+    },
+    Edit {
+        code: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        about: Option<String>,
+        #[arg(long)]
+        position: Option<i64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DecisionCommand {
+    List {
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Record a decision (proposed) or, with --question, an open question.
+    Add {
+        title: String,
+        #[arg(long)]
+        body: Option<String>,
+        /// Read the body from a file (`-` for stdin).
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        #[arg(long)]
+        question: bool,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, num_args = 1..)]
+        supersedes: Vec<String>,
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Edit an open or proposed decision.
+    Edit {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        /// Edit an accepted decision anyway (for a typo).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Accept a decision; what it supersedes is marked superseded.
+    Accept { id: String },
+    /// Set a decision's status: open, proposed or accepted.
+    Status { id: String, status: String },
+}
+
+#[derive(Subcommand)]
+enum MilestoneCommand {
+    List,
+    /// Add or change a milestone.
+    Set {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        goal: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        /// planned, current or done.
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        position: Option<i64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DocCommand {
+    List,
+    /// Print a document's Markdown.
+    Show {
+        slug: String,
+    },
+    /// Create or change a document.
+    Set {
+        slug: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        /// Read the body from a file (`-` for stdin).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Its place in the read order.
+        #[arg(long)]
+        order: Option<i64>,
+        /// Take it out of the read order.
+        #[arg(long, conflicts_with = "order")]
+        unordered: bool,
+        /// When to read it: "before any TUI work".
+        #[arg(long)]
+        when: Option<String>,
+    },
+    /// Delete a document (revert brings it back).
+    Rm {
+        slug: String,
+    },
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    match run(args) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("specpnt: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn open(args: &Args, actor: &str) -> Result<Spec> {
+    let cwd = std::env::current_dir()?;
+    Spec::open(Home::find(args.spec.as_deref(), &cwd)?, actor)
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    if path == Path::new("-") {
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text)?;
+        Ok(text)
+    } else {
+        fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
+    }
+}
+
+fn body_of(body: Option<String>, file: Option<PathBuf>) -> Result<Option<String>> {
+    match (body, file) {
+        (Some(_), Some(_)) => bail!("give the body or a file, not both"),
+        (Some(body), None) => Ok(Some(body)),
+        (None, Some(file)) => Ok(Some(read_text(&file)?)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Arguments for a tool, leaving out what was not given.
+fn arguments(pairs: Vec<(&str, Option<Value>)>) -> Value {
+    let mut map = Map::new();
+    for (key, value) in pairs {
+        if let Some(value) = value {
+            map.insert(key.to_string(), value);
+        }
+    }
+    Value::Object(map)
+}
+
+fn s(value: Option<String>) -> Option<Value> {
+    value.map(Value::String)
+}
+
+fn run(args: Args) -> Result<ExitCode> {
+    let json_out = args.json;
+    let message = args.message.clone().unwrap_or_default();
+    let Some(command) = args.command.as_ref() else {
+        return view(&args);
+    };
+    let call = |spec: &mut Spec, name: &str, tool_args: Value| -> Result<ExitCode> {
+        let tool = tools::find(name).context("internal: unknown tool")?;
+        if tool.write {
+            let (result, outcome) = spec.change(&message, |spec| tools::call(spec, name, &tool_args))?;
+            if json_out {
+                print_json(&json!({"result": result, "outcome": outcome.to_json()}));
+            } else {
+                print_result(name, &result);
+                print_outcome(&outcome);
+            }
+        } else {
+            let result = tools::call(spec, name, &tool_args)?;
+            if json_out {
+                print_json(&result);
+            } else {
+                print_result(name, &result);
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    };
+    match command {
+        Command::View => view(&args),
+        Command::Init {
+            project,
+            name,
+            owner,
+            folder,
+            git,
+            remote,
+            create_remote,
+        } => {
+            fs::create_dir_all(project)?;
+            let (_, report) = Spec::init(
+                project,
+                InitOptions {
+                    name: name.clone(),
+                    owner: owner.clone(),
+                    folder: folder.clone(),
+                    git: *git,
+                    remote: remote.clone(),
+                    create_remote: create_remote.clone(),
+                },
+            )?;
+            if json_out {
+                print_json(&report);
+            } else {
+                println!("spec: {}", report["spec"].as_str().unwrap_or_default());
+                for key in ["git", "remote", "remote_note", "ignored", "commit"] {
+                    if let Some(value) = report.get(key).and_then(Value::as_str) {
+                        println!("{key}: {value}");
+                    }
+                }
+                if let Some(files) = report.get("unmanaged_files").and_then(Value::as_array) {
+                    println!(
+                        "{} files here were not written by specpnt and are left as they are. Bring their content \
+                         in with specpnt (see `specpnt tools` and `specpnt apply`), then `specpnt render \
+                         --take-over` to replace the ones specpnt also writes.",
+                        files.len()
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Install {
+            target,
+            remote,
+            create_remote,
+        } => {
+            if target == "git" {
+                let spec = open(&args, "cli")?;
+                let project = spec.home.project_dir().context("the spec has no parent folder")?;
+                let folder = spec
+                    .home
+                    .dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "spec".into());
+                let name = spec.project()?.name;
+                drop(spec);
+                let (_, report) = Spec::init(
+                    &project,
+                    InitOptions {
+                        name: Some(name),
+                        owner: None,
+                        folder,
+                        git: true,
+                        remote: remote.clone(),
+                        create_remote: create_remote.clone(),
+                    },
+                )?;
+                print_json(&report);
+            } else {
+                print!("{}", install::snippet(target)?);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Overview => {
+            let mut spec = open(&args, "cli")?;
+            call(&mut spec, "overview", json!({}))
+        }
+        Command::Status => {
+            let spec = open(&args, "cli")?;
+            status(&spec, json_out)
+        }
+        Command::Requirement(command) => {
+            let mut spec = open(&args, "cli")?;
+            match command {
+                RequirementCommand::List {
+                    area,
+                    status,
+                    open,
+                    milestone,
+                    priority,
+                    said,
+                    query,
+                } => call(
+                    &mut spec,
+                    "list_requirements",
+                    arguments(vec![
+                        ("area", s(area.clone())),
+                        ("status", s(status.clone())),
+                        ("open", open.then_some(json!(true))),
+                        ("milestone", s(milestone.clone())),
+                        ("priority", s(priority.clone())),
+                        ("said", said.then_some(json!(true))),
+                        ("query", s(query.clone())),
+                    ]),
+                ),
+                RequirementCommand::Add {
+                    area,
+                    statement,
+                    why,
+                    priority,
+                    milestone,
+                    status,
+                    said,
+                    note,
+                    reason,
+                    id,
+                } => call(
+                    &mut spec,
+                    "add_requirement",
+                    arguments(vec![
+                        ("area", Some(json!(area))),
+                        ("statement", Some(json!(statement))),
+                        ("why", s(why.clone())),
+                        ("priority", s(priority.clone())),
+                        ("milestone", s(milestone.clone())),
+                        ("status", s(status.clone())),
+                        ("said", said.then_some(json!(true))),
+                        ("note", s(note.clone())),
+                        ("reason", s(reason.clone())),
+                        ("id", s(id.clone())),
+                    ]),
+                ),
+                RequirementCommand::Edit {
+                    id,
+                    statement,
+                    why,
+                    priority,
+                    milestone,
+                    note,
+                    said,
+                    expect_version,
+                } => call(
+                    &mut spec,
+                    "update_requirement",
+                    arguments(vec![
+                        ("id", Some(json!(id))),
+                        ("statement", s(statement.clone())),
+                        ("why", s(why.clone())),
+                        ("priority", s(priority.clone())),
+                        ("milestone", s(milestone.clone())),
+                        ("note", s(note.clone())),
+                        ("said", said.map(Value::Bool)),
+                        ("expect_version", expect_version.map(|v| json!(v))),
+                    ]),
+                ),
+            }
+        }
+        Command::Show { key } => {
+            let mut spec = open(&args, "cli")?;
+            show(&mut spec, key, json_out)
+        }
+        Command::Accept { ids, note } => {
+            let mut spec = open(&args, "cli")?;
+            call(
+                &mut spec,
+                "set_status",
+                arguments(vec![
+                    ("ids", Some(json!(ids))),
+                    ("status", Some(json!("accepted"))),
+                    ("note", s(note.clone())),
+                ]),
+            )
+        }
+        Command::Built { ids, note } => {
+            let mut spec = open(&args, "cli")?;
+            call(
+                &mut spec,
+                "set_status",
+                arguments(vec![
+                    ("ids", Some(json!(ids))),
+                    ("status", Some(json!("built"))),
+                    ("note", s(note.clone())),
+                ]),
+            )
+        }
+        Command::Propose { ids } => {
+            let mut spec = open(&args, "cli")?;
+            call(&mut spec, "set_status", json!({"ids": ids, "status": "proposed"}))
+        }
+        Command::Drop { ids, reason } => {
+            let mut spec = open(&args, "cli")?;
+            call(
+                &mut spec,
+                "set_status",
+                json!({"ids": ids, "status": "dropped", "reason": reason}),
+            )
+        }
+        Command::Area(command) => {
+            let mut spec = open(&args, "cli")?;
+            match command {
+                AreaCommand::List => call(&mut spec, "list_areas", json!({})),
+                AreaCommand::Add {
+                    code,
+                    title,
+                    about,
+                    position,
+                } => call(
+                    &mut spec,
+                    "add_area",
+                    arguments(vec![
+                        ("code", Some(json!(code))),
+                        ("title", Some(json!(title))),
+                        ("about", s(about.clone())),
+                        ("position", position.map(|p| json!(p))),
+                    ]),
+                ),
+                AreaCommand::Edit {
+                    code,
+                    title,
+                    about,
+                    position,
+                } => call(
+                    &mut spec,
+                    "update_area",
+                    arguments(vec![
+                        ("code", Some(json!(code))),
+                        ("title", s(title.clone())),
+                        ("about", s(about.clone())),
+                        ("position", position.map(|p| json!(p))),
+                    ]),
+                ),
+            }
+        }
+        Command::Decision(command) => {
+            let mut spec = open(&args, "cli")?;
+            match command {
+                DecisionCommand::List { status } => call(
+                    &mut spec,
+                    "list_decisions",
+                    arguments(vec![("status", s(status.clone()))]),
+                ),
+                DecisionCommand::Add {
+                    title,
+                    body,
+                    body_file,
+                    question,
+                    status,
+                    supersedes,
+                    date,
+                    id,
+                } => {
+                    let body = body_of(body.clone(), body_file.clone())?;
+                    call(
+                        &mut spec,
+                        "add_decision",
+                        arguments(vec![
+                            ("title", Some(json!(title))),
+                            ("body", s(body)),
+                            ("question", question.then_some(json!(true))),
+                            ("status", s(status.clone())),
+                            ("supersedes", (!supersedes.is_empty()).then(|| json!(supersedes))),
+                            ("date", s(date.clone())),
+                            ("id", s(id.clone())),
+                        ]),
+                    )
+                }
+                DecisionCommand::Edit {
+                    id,
+                    title,
+                    body,
+                    body_file,
+                    force,
+                } => {
+                    let body = body_of(body.clone(), body_file.clone())?;
+                    call(
+                        &mut spec,
+                        "update_decision",
+                        arguments(vec![
+                            ("id", Some(json!(id))),
+                            ("title", s(title.clone())),
+                            ("body", s(body)),
+                            ("force", force.then_some(json!(true))),
+                        ]),
+                    )
+                }
+                DecisionCommand::Accept { id } => call(
+                    &mut spec,
+                    "set_decision_status",
+                    json!({"id": id, "status": "accepted"}),
+                ),
+                DecisionCommand::Status { id, status } => {
+                    call(&mut spec, "set_decision_status", json!({"id": id, "status": status}))
+                }
+            }
+        }
+        Command::Milestone(command) => {
+            let mut spec = open(&args, "cli")?;
+            match command {
+                MilestoneCommand::List => call(&mut spec, "list_milestones", json!({})),
+                MilestoneCommand::Set {
+                    id,
+                    title,
+                    goal,
+                    body,
+                    body_file,
+                    status,
+                    position,
+                } => {
+                    let body = body_of(body.clone(), body_file.clone())?;
+                    call(
+                        &mut spec,
+                        "set_milestone",
+                        arguments(vec![
+                            ("id", Some(json!(id))),
+                            ("title", s(title.clone())),
+                            ("goal", s(goal.clone())),
+                            ("body", s(body)),
+                            ("status", s(status.clone())),
+                            ("position", position.map(|p| json!(p))),
+                        ]),
+                    )
+                }
+            }
+        }
+        Command::Doc(command) => {
+            let mut spec = open(&args, "cli")?;
+            match command {
+                DocCommand::List => call(&mut spec, "list_documents", json!({})),
+                DocCommand::Show { slug } => {
+                    let document = spec.document(slug)?;
+                    if json_out {
+                        print_json(&json!(document));
+                    } else {
+                        println!("# {}\n\n{}", document.title, document.body);
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                DocCommand::Set {
+                    slug,
+                    title,
+                    body,
+                    file,
+                    order,
+                    unordered,
+                    when,
+                } => {
+                    let body = body_of(body.clone(), file.clone())?;
+                    let position = if *unordered {
+                        Some(Value::Null)
+                    } else {
+                        order.map(|o| json!(o))
+                    };
+                    call(
+                        &mut spec,
+                        "write_document",
+                        arguments(vec![
+                            ("slug", Some(json!(slug))),
+                            ("title", s(title.clone())),
+                            ("body", s(body)),
+                            ("position", position),
+                            ("when", s(when.clone())),
+                        ]),
+                    )
+                }
+                DocCommand::Rm { slug } => call(&mut spec, "delete_document", json!({"slug": slug})),
+            }
+        }
+        Command::Project { name, owner } => {
+            let mut spec = open(&args, "cli")?;
+            call(
+                &mut spec,
+                "set_project",
+                arguments(vec![("name", s(name.clone())), ("owner", s(owner.clone()))]),
+            )
+        }
+        Command::Log { key, limit } => {
+            let mut spec = open(&args, "cli")?;
+            call(
+                &mut spec,
+                "history",
+                arguments(vec![("key", s(key.clone())), ("limit", Some(json!(limit)))]),
+            )
+        }
+        Command::Revert { revision } => {
+            let mut spec = open(&args, "cli")?;
+            call(&mut spec, "revert", json!({"revision": revision}))
+        }
+        Command::Search { query } => {
+            let mut spec = open(&args, "cli")?;
+            call(&mut spec, "search", json!({"query": query}))
+        }
+        Command::Check => {
+            let spec = open(&args, "cli")?;
+            let found = check::check(&spec)?;
+            if json_out {
+                print_json(&json!(found));
+            } else if found.is_empty() {
+                println!("nothing to report");
+            } else {
+                for f in &found {
+                    println!("{:<7}  {:<22}  {}", f.level, f.key, f.message);
+                }
+            }
+            Ok(if found.iter().any(|f| f.level == "error") {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
+        Command::Apply { file } => {
+            let mut spec = open(&args, "cli")?;
+            let text = read_text(file)?;
+            let ops: Vec<Value> = serde_json::from_str(&text).context("apply takes a JSON list of operations")?;
+            let message = if message.is_empty() {
+                format!("Apply {} operations", ops.len())
+            } else {
+                message.clone()
+            };
+            let (results, outcome) = tools::apply(&mut spec, &ops, &message)?;
+            if json_out {
+                print_json(&json!({"results": results, "outcome": outcome.to_json()}));
+            } else {
+                println!("{} operations applied", results.len());
+                print_outcome(&outcome);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Tools => {
+            for tool in tools::TOOLS {
+                if json_out {
+                    print_json(
+                        &json!({"op": tool.name, "write": tool.write, "description": tool.description,
+                                       "arguments": tools::schema(tool)}),
+                    );
+                    continue;
+                }
+                let schema = tools::schema(tool);
+                let names: Vec<String> = schema["properties"]
+                    .as_object()
+                    .map(|m| {
+                        m.keys()
+                            .map(|k| {
+                                if tool.required.contains(&k.as_str()) {
+                                    k.clone()
+                                } else {
+                                    format!("[{k}]")
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let kind = if tool.write { "write" } else { "read " };
+                println!("{kind}  {:<20} {}", tool.name, names.join(" "));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Export => {
+            let spec = open(&args, "cli")?;
+            print_json(&json!(spec.snapshot()?));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Render { take_over, force } => {
+            let spec = open(&args, "cli")?;
+            let report = spec.render(*take_over, *force)?;
+            print_report(&report, json_out);
+            if spec.home.is_git()
+                && spec.home.settings()?.auto_commit
+                && let Some(commit) = spec.commit_owned(&if message.is_empty() {
+                    "Write the spec's files".to_string()
+                } else {
+                    message.clone()
+                })?
+            {
+                println!("committed {commit}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Sync { push } => {
+            let spec = open(&args, "cli")?;
+            let report = spec.render(false, false)?;
+            print_report(&report, json_out);
+            let message = if message.is_empty() {
+                "Update the spec".to_string()
+            } else {
+                message.clone()
+            };
+            match spec.commit_owned(&message)? {
+                Some(commit) => println!("committed {commit}"),
+                None => println!("nothing to commit"),
+            }
+            if *push {
+                println!("pushed to {}", git::push(&spec.home.dir)?);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Rebuild { to_journal } => {
+            let mut spec = open(&args, "cli")?;
+            if *to_journal {
+                println!("{} revisions written back to the journal", spec.restore_journal()?);
+            } else {
+                println!("{} revisions replayed from the journal", spec.rebuild_from_journal()?);
+                print_report(&spec.render(false, false)?, json_out);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Settings { auto_commit } => {
+            let spec = open(&args, "cli")?;
+            let mut settings = spec.home.settings()?;
+            if let Some(value) = auto_commit {
+                settings.auto_commit = matches!(value.as_str(), "on" | "true" | "yes" | "1");
+                spec.home.save_settings(&settings)?;
+            }
+            print_json(&json!(settings));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Mcp {
+            allow_accept,
+            allow_push,
+        } => {
+            let spec = open(&args, "mcp")?;
+            let mut server = mcp::Server::new(
+                spec,
+                mcp::Powers {
+                    accept: *allow_accept,
+                    push: *allow_push,
+                },
+            );
+            server.serve(io::stdin().lock(), io::stdout().lock())?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn view(args: &Args) -> Result<ExitCode> {
+    if !io::stdout().is_terminal() {
+        bail!("the viewer needs a terminal; see `specpnt --help` for the commands");
+    }
+    let mut spec = open(args, "tui")?;
+    tui::run(&mut spec)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn status(spec: &Spec, json_out: bool) -> Result<ExitCode> {
+    let snapshot = spec.snapshot()?;
+    let manifest = render::Manifest::load(&spec.home)?;
+    let wanted = render::files(&snapshot);
+    let stale: Vec<&String> = wanted
+        .iter()
+        .filter(|(path, content)| {
+            fs::read_to_string(spec.home.dir.join(path.as_str()))
+                .map(|t| render::hash(&t) != render::hash(content))
+                .unwrap_or(true)
+        })
+        .map(|(path, _)| path)
+        .collect();
+    let git_status = spec
+        .home
+        .is_git()
+        .then(|| git::status(&spec.home.dir).unwrap_or_default());
+    let value = json!({
+        "spec": spec.home.dir.display().to_string(),
+        "database": spec.home.db_path().display().to_string(),
+        "project": snapshot.project,
+        "requirements": spec::Snapshot::counts(snapshot.requirements.iter()),
+        "decisions": snapshot.decisions.len(),
+        "milestones": snapshot.milestones.len(),
+        "documents": snapshot.documents.len(),
+        "revisions": spec.store.last_seq()?,
+        "files_owned": manifest.files.len(),
+        "files_not_matching": stale,
+        "unmanaged_files": spec.unowned_files()?,
+        "git": git_status.as_ref().map(|lines| json!({
+            "remote": git::remote_url(&spec.home.dir),
+            "branch": git::branch(&spec.home.dir),
+            "ahead_behind": git::ahead_behind(&spec.home.dir),
+            "uncommitted": lines,
+        })),
+        "auto_commit": spec.home.settings()?.auto_commit,
+    });
+    if json_out {
+        print_json(&value);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("spec       {}", spec.home.dir.display());
+    println!("project    {}", snapshot.project.name);
+    let counts = spec::Snapshot::counts(snapshot.requirements.iter());
+    println!(
+        "items      {} requirements ({} proposed, {} accepted, {} built, {} dropped), {} decisions, {} milestones, {} documents",
+        snapshot.requirements.len(),
+        counts["proposed"],
+        counts["accepted"],
+        counts["built"],
+        counts["dropped"],
+        snapshot.decisions.len(),
+        snapshot.milestones.len(),
+        snapshot.documents.len()
+    );
+    println!("revisions  {}", spec.store.last_seq()?);
+    if stale.is_empty() {
+        println!("files      match the database");
+    } else {
+        println!(
+            "files      {} do not match the database: {} (`specpnt check` says why)",
+            stale.len(),
+            stale.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+        );
+    }
+    let unmanaged = spec.unowned_files()?;
+    if !unmanaged.is_empty() {
+        println!("own files  {} files are the person's own, left alone", unmanaged.len());
+    }
+    match git_status {
+        Some(lines) => {
+            println!(
+                "git        {} on {}{}",
+                git::remote_url(&spec.home.dir).unwrap_or_else(|| "no remote".into()),
+                git::branch(&spec.home.dir).unwrap_or_default(),
+                git::ahead_behind(&spec.home.dir)
+                    .map(|(ahead, behind)| format!(", {ahead} ahead, {behind} behind"))
+                    .unwrap_or_default()
+            );
+            if lines.is_empty() {
+                println!("           clean");
+            } else {
+                println!("           {} uncommitted changes", lines.len());
+            }
+        }
+        None => println!("git        not a repository (`specpnt install git`)"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn show(spec: &mut Spec, key: &str, json_out: bool) -> Result<ExitCode> {
+    let upper = key.trim().to_ascii_uppercase();
+    let (tool, args) = if model::split_requirement_id(&upper).is_ok() {
+        ("get_requirement", json!({"id": upper}))
+    } else if model::split_decision_id(&upper).is_ok() {
+        ("get_decision", json!({"id": upper}))
+    } else if model::check_milestone_id(&upper).is_ok() {
+        ("get_milestone", json!({"id": upper}))
+    } else if spec.area(&upper).is_ok() {
+        let requirements = tools::call(spec, "list_requirements", &json!({"area": upper}))?;
+        if json_out {
+            print_json(&json!({"area": spec.area(&upper)?, "requirements": requirements}));
+        } else {
+            let area = spec.area(&upper)?;
+            println!("{} — {}\n", area.code, area.title);
+            if !area.about.is_empty() {
+                println!("{}\n", area.about);
+            }
+            print_result("list_requirements", &requirements);
+        }
+        return Ok(ExitCode::SUCCESS);
+    } else {
+        ("read_document", json!({"slug": key}))
+    };
+    let result = tools::call(spec, tool, &args)?;
+    if json_out {
+        print_json(&result);
+    } else {
+        print_result(tool, &result);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_json(value: &Value) {
+    println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+}
+
+fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn requirement_line(r: &Value) -> String {
+    let milestone = str_of(r, "milestone");
+    let at = if milestone.is_empty() {
+        String::new()
+    } else {
+        format!("@{milestone}")
+    };
+    let said = if r["said"].as_bool().unwrap_or(false) {
+        " [said]"
+    } else {
+        ""
+    };
+    format!(
+        "{:<10} {:<9} {:<10} {}{said}",
+        str_of(r, "id"),
+        str_of(r, "status"),
+        format!("{}{at}", str_of(r, "priority")),
+        str_of(r, "statement")
+    )
+}
+
+fn print_history(history: &Value) {
+    if let Some(items) = history.as_array().filter(|h| !h.is_empty()) {
+        println!("\nhistory:");
+        for h in items {
+            println!(
+                "  {}  {:<4} {}  ({})",
+                str_of(h, "time"),
+                str_of(h, "actor"),
+                str_of(h, "message"),
+                spec::short(str_of(h, "revision"))
+            );
+        }
+    }
+}
+
+/// Text for a tool's result, for a person at a terminal.
+fn print_result(tool: &str, result: &Value) {
+    let empty = Vec::new();
+    let items = result.as_array().unwrap_or(&empty);
+    match tool {
+        "list_requirements" => {
+            for r in items {
+                println!("{}", requirement_line(r));
+            }
+            if items.is_empty() {
+                println!("no requirements match");
+            }
+        }
+        "add_requirement" | "update_requirement" => println!("{}", requirement_line(result)),
+        "set_status" => {
+            for r in items {
+                println!("{}", requirement_line(r));
+            }
+        }
+        "get_requirement" => {
+            let r: Option<model::Requirement> = serde_json::from_value(result.clone()).ok();
+            if let Some(r) = r {
+                print!("{}", render::requirement_entry(&r));
+                println!(
+                    "  area {} · version {} · created {}",
+                    r.area, result["version"], r.created
+                );
+            }
+            print_history(&result["history"]);
+        }
+        "list_decisions" => {
+            for d in items {
+                println!(
+                    "{:<6} {:<10} {}  {}",
+                    str_of(d, "id"),
+                    str_of(d, "status"),
+                    str_of(d, "date"),
+                    str_of(d, "title")
+                );
+            }
+        }
+        "get_decision" | "add_decision" | "update_decision" | "set_decision_status" => {
+            println!("{} — {}", str_of(result, "id"), str_of(result, "title"));
+            println!("{} · {}", str_of(result, "status"), str_of(result, "date"));
+            if let Some(by) = result.get("superseded_by").and_then(Value::as_str) {
+                println!("superseded by {by}");
+            }
+            if tool == "get_decision" && !str_of(result, "body").is_empty() {
+                println!("\n{}", str_of(result, "body"));
+            }
+            print_history(&result["history"]);
+        }
+        "list_milestones" => {
+            for m in items {
+                let c = &m["counts"];
+                println!(
+                    "{:<4} {:<8} {}  ({} built, {} accepted, {} proposed)",
+                    str_of(m, "id"),
+                    str_of(m, "status"),
+                    str_of(m, "title"),
+                    c["built"],
+                    c["accepted"],
+                    c["proposed"]
+                );
+            }
+        }
+        "get_milestone" => {
+            println!(
+                "{} — {} ({})",
+                str_of(result, "id"),
+                str_of(result, "title"),
+                str_of(result, "status")
+            );
+            if !str_of(result, "goal").is_empty() {
+                println!("goal: {}", str_of(result, "goal"));
+            }
+            if !str_of(result, "body").is_empty() {
+                println!("\n{}", str_of(result, "body"));
+            }
+            println!();
+            for r in result["requirements"].as_array().unwrap_or(&empty) {
+                println!("{}", requirement_line(r));
+            }
+        }
+        "list_areas" => {
+            for a in items {
+                let c = &a["counts"];
+                println!(
+                    "{:<8} {}  ({} built, {} accepted, {} proposed)",
+                    str_of(a, "code"),
+                    str_of(a, "title"),
+                    c["built"],
+                    c["accepted"],
+                    c["proposed"]
+                );
+            }
+        }
+        "list_documents" => {
+            for d in items {
+                let order = d["position"].as_i64().map_or("-".to_string(), |p| p.to_string());
+                println!("{order:>3}  {:<28} {}", str_of(d, "file"), str_of(d, "title"));
+            }
+        }
+        "read_document" => println!("# {}\n\n{}", str_of(result, "title"), str_of(result, "body")),
+        "history" => {
+            for h in items {
+                println!(
+                    "{}  {:<4} {:<7} {:<12} {}  ({})",
+                    str_of(h, "time"),
+                    str_of(h, "actor"),
+                    str_of(h, "op"),
+                    str_of(h, "key"),
+                    str_of(h, "message"),
+                    spec::short(str_of(h, "revision"))
+                );
+            }
+        }
+        "search" => {
+            for h in items {
+                println!(
+                    "{:<12} {:<14} {}",
+                    str_of(h, "kind"),
+                    str_of(h, "key"),
+                    str_of(h, "title")
+                );
+            }
+            if items.is_empty() {
+                println!("nothing found");
+            }
+        }
+        "overview" => print_overview(result),
+        "write_document" => println!("{} ({})", path_of(str_of(result, "slug")), str_of(result, "title")),
+        "add_area" | "update_area" => println!("{} — {}", str_of(result, "code"), str_of(result, "title")),
+        "set_milestone" => println!(
+            "{} — {} ({})",
+            str_of(result, "id"),
+            str_of(result, "title"),
+            str_of(result, "status")
+        ),
+        "revert" => println!(
+            "reverted {} ({} {})",
+            str_of(result, "revision"),
+            str_of(result, "op"),
+            str_of(result, "key")
+        ),
+        "delete_document" | "set_project" => {}
+        _ => print_json(result),
+    }
+}
+
+fn print_overview(o: &Value) {
+    let empty = Vec::new();
+    println!("{} — {}", str_of(&o["project"], "name"), str_of(o, "spec"));
+    let c = &o["requirements"];
+    println!(
+        "requirements: {} proposed, {} accepted, {} built, {} dropped",
+        c["proposed"], c["accepted"], c["built"], c["dropped"]
+    );
+    if let Some(current) = o["current_milestone"].as_str() {
+        println!("current milestone: {current}");
+    }
+    println!("\nread order:");
+    for (i, d) in o["read_order"].as_array().unwrap_or(&empty).iter().enumerate() {
+        let when = str_of(d, "when");
+        let when = if when.is_empty() {
+            String::new()
+        } else {
+            format!(" — {when}")
+        };
+        println!("  {}. {} ({}){when}", i + 1, str_of(d, "title"), str_of(d, "file"));
+    }
+    let areas = o["areas"].as_array().unwrap_or(&empty);
+    if !areas.is_empty() {
+        println!("\nareas:");
+        for a in areas {
+            let c = &a["counts"];
+            println!(
+                "  {:<8} {}  ({} open, {} built)",
+                str_of(a, "code"),
+                str_of(a, "title"),
+                c["proposed"].as_u64().unwrap_or(0) + c["accepted"].as_u64().unwrap_or(0),
+                c["built"]
+            );
+        }
+    }
+    let open = o["open_decisions"].as_array().unwrap_or(&empty);
+    if !open.is_empty() {
+        println!("\nwaiting on a decision:");
+        for d in open {
+            println!(
+                "  {:<6} {:<9} {}",
+                str_of(d, "id"),
+                str_of(d, "status"),
+                str_of(d, "title")
+            );
+        }
+    }
+}
+
+fn print_outcome(outcome: &spec::Outcome) {
+    if outcome.changes.is_empty() {
+        println!("nothing changed");
+    }
+    if let Some(commit) = &outcome.commit {
+        println!("committed {commit}");
+    }
+    for note in &outcome.notes {
+        eprintln!("note: {note}");
+    }
+    if !outcome.files.kept_unowned.is_empty() {
+        eprintln!(
+            "note: left {} files specpnt did not write: {} (`specpnt render --take-over` replaces them)",
+            outcome.files.kept_unowned.len(),
+            outcome.files.kept_unowned.join(", ")
+        );
+    }
+}
+
+fn print_report(report: &render::Report, json_out: bool) {
+    if json_out {
+        print_json(&json!(report));
+        return;
+    }
+    for path in &report.written {
+        println!("wrote {path}");
+    }
+    for path in &report.removed {
+        println!("removed {path}");
+    }
+    for path in &report.kept_edited {
+        println!("kept {path}: edited by hand (--force replaces it)");
+    }
+    for path in &report.kept_unowned {
+        println!("kept {path}: not written by specpnt (--take-over replaces it)");
+    }
+    if report == &render::Report::default() {
+        println!("files match the database");
+    }
+}
