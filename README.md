@@ -40,6 +40,8 @@ The Markdown is for reading on GitHub, in an editor, or by an agent following `s
 
 ## Quick start
 
+A tagged release on GitHub has archives for Linux, macOS and Windows (x86-64 and ARM), with SHA-256 checksums and build provenance. Or build it:
+
 ```sh
 cargo install --path .
 
