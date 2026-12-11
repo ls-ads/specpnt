@@ -177,6 +177,19 @@ pub struct DocumentEdit {
     pub after: Option<String>,
 }
 
+/// How the CLI is recorded: `cli:terminal` when it runs at a terminal, so
+/// a person is typing, and `cli:script` otherwise, as when an agent runs it
+/// from its shell (convention 1.3 and 9). A person piping into specpnt is
+/// recorded as a script, which only leaves that work unguarded.
+pub fn cli_actor() -> &'static str {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        "cli:terminal"
+    } else {
+        "cli:script"
+    }
+}
+
 /// What a change did beyond the database.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Outcome {
@@ -320,7 +333,7 @@ impl Spec {
                 }
             }
         }
-        let mut spec = Spec::open(home, "cli")?;
+        let mut spec = Spec::open(home, cli_actor())?;
         let name = options.name.clone().unwrap_or_else(|| folder_name(project));
         let ((), outcome) = spec.change("Start the spec with specpnt", |spec| {
             if spec.store.get(PROJECT, PROJECT)?.is_none() || options.name.is_some() || options.owner.is_some() {
@@ -605,15 +618,33 @@ impl Spec {
 
     /// Under no power does an agent's work replace what the person wrote
     /// or last edited (convention 9): over MCP, an item whose latest
-    /// revision is the person's (`cli` or `tui`) is not edited, replaced,
-    /// removed or reverted. Status changes and notes are not replacements.
+    /// revision is the person's is not edited, replaced, removed or
+    /// reverted. Status changes and notes are not replacements.
+    ///
+    /// The person is the viewer (`tui`, which only runs on a terminal) and
+    /// the CLI at a terminal (`cli:terminal`). A plain `cli` is from before
+    /// specpnt told the two apart, when agents also ran the CLI, so it is
+    /// not known to be the person's: of those, only accepted, built and
+    /// superseded items are guarded, and nothing is rewritten.
     fn keep_persons_work(&self, kind: &str, key: &str) -> Result<()> {
         if !self.actor.starts_with("mcp") {
             return Ok(());
         }
-        if let Some(last) = self.store.revisions(Some(kind), Some(key), 1)?.first()
-            && matches!(last.actor.as_str(), "cli" | "tui")
-        {
+        let Some(last) = self.store.revisions(Some(kind), Some(key), 1)?.first().cloned() else {
+            return Ok(());
+        };
+        let persons = match last.actor.as_str() {
+            "tui" | "cli:terminal" => true,
+            "cli" => {
+                let status = self.store.get(kind, key)?.and_then(|(v, _)| v.get("status").cloned());
+                matches!(
+                    status.as_ref().and_then(Value::as_str),
+                    Some("accepted" | "built" | "superseded")
+                )
+            }
+            _ => false,
+        };
+        if persons {
             bail!(
                 "{key} was last written by the person, not an agent: an agent does not replace their work under \
                  any power. Ask them to change it, or add a note or a proposed item instead"
@@ -1680,7 +1711,7 @@ pub mod tests {
     fn an_agent_does_not_replace_the_persons_work() {
         let project = temp_project();
         let mut spec = new_spec(&project);
-        spec.actor = "cli".into();
+        spec.actor = "cli:terminal".into();
         spec.change("", |s| {
             s.add_area("SAFE", "safety", "", None)?;
             s.add_requirement(NewRequirement {
@@ -1690,7 +1721,33 @@ pub mod tests {
             })
         })
         .unwrap();
+        // Before specpnt told them apart, `cli` was the person or an agent's
+        // script: only what was accepted or built is guarded.
+        spec.actor = "cli".into();
+        let legacy = |statement: &str, status: Status| NewRequirement {
+            area: "SAFE".into(),
+            statement: statement.into(),
+            status: Some(status),
+            ..Default::default()
+        };
+        spec.change("", |s| s.add_requirement(legacy("An old proposal.", Status::Proposed)))
+            .unwrap();
+        spec.change("", |s| s.add_requirement(legacy("An old agreement.", Status::Accepted)))
+            .unwrap();
+        spec.actor = "cli:script".into();
+        spec.change("", |s| s.add_requirement(legacy("A script's idea.", Status::Proposed)))
+            .unwrap();
         spec.actor = "mcp:test".into();
+        let edit_one = |spec: &mut Spec, id: &str| {
+            let edit = RequirementEdit {
+                why: Some("Reworded.".into()),
+                ..Default::default()
+            };
+            spec.change("", |s| s.update_requirement(id, edit, None)).is_ok()
+        };
+        assert!(edit_one(&mut spec, "SAFE-002"), "a legacy proposal stays editable");
+        assert!(!edit_one(&mut spec, "SAFE-003"), "a legacy agreement is guarded");
+        assert!(edit_one(&mut spec, "SAFE-004"), "a script is not the person");
         spec.write_power = true;
         let edit = |statement: &str| RequirementEdit {
             statement: Some(statement.into()),
@@ -1713,7 +1770,7 @@ pub mod tests {
             })
         })
         .unwrap();
-        spec.change("", |s| s.update_requirement("SAFE-002", edit("A better idea."), None))
+        spec.change("", |s| s.update_requirement("SAFE-005", edit("A better idea."), None))
             .unwrap();
         spec.change("", |s| {
             s.set_status("SAFE-001", Status::Dropped, None, Some("dup".into()))

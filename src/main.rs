@@ -542,6 +542,7 @@ fn main() -> ExitCode {
 
 fn open(args: &Args, actor: &str) -> Result<Spec> {
     let cwd = std::env::current_dir()?;
+    let actor = if actor == "cli" { spec::cli_actor() } else { actor };
     Spec::open(Home::find(args.spec.as_deref(), &cwd)?, actor)
 }
 
