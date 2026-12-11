@@ -151,6 +151,7 @@ pub struct MilestoneEdit {
     pub body: Option<String>,
     pub status: Option<MilestoneStatus>,
     pub position: Option<i64>,
+    pub evidence: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1063,6 +1064,7 @@ impl Spec {
             date,
             supersedes,
             superseded_by: String::new(),
+            notes: Vec::new(),
         };
         self.save(DECISION, &id, &decision, format!("add {id}"))?;
         if status == DecisionStatus::Accepted {
@@ -1117,6 +1119,24 @@ impl Spec {
         }
         let key = d.id.clone();
         self.save(DECISION, &key, &d, format!("edit {key}"))?;
+        Ok(d)
+    }
+
+    /// Add a dated note to a decision. Allowed whatever its status, since a
+    /// note never changes what was decided.
+    pub fn add_decision_note(&mut self, id: &str, text: &str, date: Option<String>) -> Result<Decision> {
+        let mut d = self.decision(id)?;
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            bail!("a note needs text");
+        }
+        let date = date.unwrap_or_else(time::today);
+        if !time::is_date(&date) {
+            bail!("`{date}` is not a date: YYYY-MM-DD");
+        }
+        d.notes.push(DecisionNote { date, text });
+        let key = d.id.clone();
+        self.save(DECISION, &key, &d, format!("note on {key}"))?;
         Ok(d)
     }
 
@@ -1184,6 +1204,9 @@ impl Spec {
         }
         if let Some(position) = edit.position {
             m.position = position;
+        }
+        if let Some(evidence) = edit.evidence {
+            m.evidence = evidence.trim().to_string();
         }
         if m.title.is_empty() {
             bail!("milestone {id} needs a title");

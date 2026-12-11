@@ -114,19 +114,6 @@ pub fn check(spec: &Spec) -> Result<Vec<Finding>> {
             }
         }
     }
-    let current: Vec<&str> = s
-        .milestones
-        .iter()
-        .filter(|m| m.status == MilestoneStatus::Current)
-        .map(|m| m.id.as_str())
-        .collect();
-    if current.len() > 1 {
-        found.push(finding(
-            "warning",
-            current[0],
-            format!("more than one milestone is current: {}", current.join(", ")),
-        ));
-    }
     for a in &s.areas {
         if !s.requirements.iter().any(|r| r.area == a.code) {
             found.push(finding("info", &a.code, "area has no requirements".into()));

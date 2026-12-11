@@ -636,7 +636,11 @@ fn run_edit(spec: &mut Spec, edit: &Edit) -> Result<Option<String>> {
                 ("title", String::new()),
                 ("status", "planned".into()),
             ],
-            vec![("goal", String::new()), ("body", String::new())],
+            vec![
+                ("goal", String::new()),
+                ("body", String::new()),
+                ("evidence", String::new()),
+            ],
         ),
         Edit::Milestone(id) => {
             let m = snapshot.milestone(id).ok_or_else(|| anyhow!("{id} is gone"))?;
@@ -647,7 +651,11 @@ fn run_edit(spec: &mut Spec, edit: &Edit) -> Result<Option<String>> {
                     ("status", m.status.name().into()),
                     ("position", m.position.to_string()),
                 ],
-                vec![("goal", m.goal.clone()), ("body", m.body.clone())],
+                vec![
+                    ("goal", m.goal.clone()),
+                    ("body", m.body.clone()),
+                    ("evidence", m.evidence.clone()),
+                ],
             )
         }
         Edit::AddDocument => (
@@ -755,6 +763,7 @@ fn run_edit(spec: &mut Spec, edit: &Edit) -> Result<Option<String>> {
             changed(&mut args, "status", existing.status.name(), field(&f, "status"));
             changed(&mut args, "goal", &existing.goal, section(&f, "goal"));
             changed(&mut args, "body", &existing.body, section(&f, "body"));
+            changed(&mut args, "evidence", &existing.evidence, section(&f, "evidence"));
             if let Some(position) = field(&f, "position").and_then(|p| p.parse::<i64>().ok())
                 && position != existing.position
             {

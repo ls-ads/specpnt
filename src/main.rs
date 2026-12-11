@@ -313,6 +313,13 @@ enum DecisionCommand {
     },
     /// Accept a decision; what it supersedes is marked superseded.
     Accept { id: String },
+    /// Add a dated note to a decision, accepted ones included.
+    Note {
+        id: String,
+        text: String,
+        #[arg(long)]
+        date: Option<String>,
+    },
     /// Set a decision's status: open, proposed or accepted.
     Status { id: String, status: String },
 }
@@ -336,6 +343,9 @@ enum MilestoneCommand {
         status: Option<String>,
         #[arg(long)]
         position: Option<i64>,
+        /// What shows it built: a built/ record, commits, test runs.
+        #[arg(long)]
+        evidence: Option<String>,
     },
 }
 
@@ -736,6 +746,15 @@ fn run(args: Args) -> Result<ExitCode> {
                         ]),
                     )
                 }
+                DecisionCommand::Note { id, text, date } => call(
+                    &mut spec,
+                    "add_decision_note",
+                    arguments(vec![
+                        ("id", Some(json!(id))),
+                        ("text", Some(json!(text))),
+                        ("date", s(date.clone())),
+                    ]),
+                ),
                 DecisionCommand::Accept { id } => call(
                     &mut spec,
                     "set_decision_status",
@@ -758,6 +777,7 @@ fn run(args: Args) -> Result<ExitCode> {
                     body_file,
                     status,
                     position,
+                    evidence,
                 } => {
                     let body = body_of(body.clone(), body_file.clone())?;
                     call(
@@ -770,6 +790,7 @@ fn run(args: Args) -> Result<ExitCode> {
                             ("body", s(body)),
                             ("status", s(status.clone())),
                             ("position", position.map(|p| json!(p))),
+                            ("evidence", s(evidence.clone())),
                         ]),
                     )
                 }
@@ -1201,7 +1222,7 @@ fn print_result(tool: &str, result: &Value) {
                 );
             }
         }
-        "get_decision" | "add_decision" | "update_decision" | "set_decision_status" => {
+        "get_decision" | "add_decision" | "update_decision" | "set_decision_status" | "add_decision_note" => {
             println!("{} — {}", str_of(result, "id"), str_of(result, "title"));
             println!("{} · {}", str_of(result, "status"), str_of(result, "date"));
             if let Some(by) = result.get("superseded_by").and_then(Value::as_str) {

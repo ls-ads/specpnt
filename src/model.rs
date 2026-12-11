@@ -191,6 +191,16 @@ pub struct Decision {
     pub supersedes: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub superseded_by: String,
+    /// Dated notes added later. They never change what was decided, so an
+    /// accepted decision takes them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<DecisionNote>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DecisionNote {
+    pub date: String,
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +242,9 @@ pub struct Milestone {
     pub status: MilestoneStatus,
     #[serde(default)]
     pub position: i64,
+    /// What shows it was built: a built/ record, commits, test runs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -318,6 +331,7 @@ pub fn check_slug(slug: &str) -> Result<()> {
                 && !part.starts_with('.')
         })
         && slug != "requirements"
+        && !slug.eq_ignore_ascii_case("readme")
         && !slug.starts_with("requirements/")
         && !slug.starts_with(".specpnt");
     if ok {

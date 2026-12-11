@@ -93,7 +93,12 @@ pub fn commit(dir: &Path, paths: &[PathBuf], message: &str) -> Result<Option<Str
     commit
         .args(["commit", "--quiet", "--no-verify", "-m", message, "--only", "--"])
         .args(&paths);
-    run(commit, "commit the spec")?;
+    if let Err(error) = run(commit, "commit the spec") {
+        let mut unstage = git(dir);
+        unstage.args(["reset", "--quiet", "--"]).args(&paths);
+        let _ = unstage.output();
+        return Err(error);
+    }
     let mut head = git(dir);
     head.args(["rev-parse", "--short", "HEAD"]);
     Ok(Some(text(&run(head, "read the new commit")?)))

@@ -104,7 +104,7 @@ pub const TOOLS: &[Tool] = &[
                       dropped (with a reason).",
         write: true,
         properties: || {
-            json!({"ids": {"type": "array", "items": s(), "description": "One or more IDs."},
+            json!({"ids": {"type": ["array", "string"], "items": s(), "description": "One or more IDs."},
                    "status": status(), "note": s(), "reason": s(), "message": message()})
         },
         required: &["ids", "status"],
@@ -153,7 +153,7 @@ pub const TOOLS: &[Tool] = &[
             json!({"title": s(), "body": d("Markdown: the options, the reasons, the cost."),
                    "question": b("An open question (Q-NNN)."),
                    "status": {"enum": ["open", "proposed", "accepted", "superseded"]},
-                   "supersedes": {"type": "array", "items": s()},
+                   "supersedes": {"type": ["array", "string"], "items": s()},
                    "date": d("YYYY-MM-DD; today when left out."),
                    "id": d("Keep this ID when bringing a spec in."), "message": message()})
         },
@@ -168,6 +168,14 @@ pub const TOOLS: &[Tool] = &[
                    "force": b("Owner only: fix a typo in an accepted decision."), "message": message()})
         },
         required: &["id"],
+    },
+    Tool {
+        name: "add_decision_note",
+        description: "Add a dated note to a decision, accepted ones included: a later remark, a correction of \
+                      scope, a pointer. It never changes what was decided; to change that, supersede it.",
+        write: true,
+        properties: || json!({"id": s(), "text": s(), "date": d("YYYY-MM-DD; today when left out."), "message": message()}),
+        required: &["id", "text"],
     },
     Tool {
         name: "set_decision_status",
@@ -196,7 +204,8 @@ pub const TOOLS: &[Tool] = &[
         write: true,
         properties: || {
             json!({"id": s(), "title": s(), "goal": s(), "body": d("Markdown."),
-                   "status": {"enum": ["planned", "current", "done"]}, "position": i("Order."), "message": message()})
+                   "status": {"enum": ["planned", "current", "done"]}, "position": i("Order."),
+                   "evidence": d("What shows it built: a built/ record, commits, test runs."), "message": message()})
         },
         required: &["id"],
     },
@@ -346,6 +355,33 @@ fn history_of(spec: &Spec, kind: &str, key: &str) -> Result<Value> {
     ))
 }
 
+/// What a value should have been, when it is not what the schema says.
+/// A wrong type is refused rather than read as nothing, so text sent where
+/// a flag goes is never silently lost.
+fn mismatch(property: &Value, value: &Value) -> Option<String> {
+    if let Some(choices) = property.get("enum").and_then(Value::as_array) {
+        return (!choices.contains(value)).then(|| {
+            let names: Vec<String> = choices.iter().map(|c| c.to_string()).collect();
+            format!("one of {}", names.join(", "))
+        });
+    }
+    let types: Vec<&str> = match property.get("type") {
+        Some(Value::String(t)) => vec![t.as_str()],
+        Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).collect(),
+        _ => return None,
+    };
+    let fits = types.iter().any(|t| match *t {
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "null" => value.is_null(),
+        _ => true,
+    });
+    (!fits).then(|| format!("a {}", types.join(" or ")))
+}
+
 /// Refuse arguments a tool does not take, so a misspelt one is not ignored.
 fn check_arguments(tool: &Tool, args: &Value) -> Result<()> {
     let Some(map) = args.as_object() else {
@@ -353,10 +389,16 @@ fn check_arguments(tool: &Tool, args: &Value) -> Result<()> {
     };
     let schema = schema(tool);
     let known = schema["properties"].as_object().cloned().unwrap_or_default();
-    for key in map.keys() {
-        if key != "op" && !known.contains_key(key) {
+    for (key, value) in map {
+        if key == "op" {
+            continue;
+        }
+        let Some(property) = known.get(key) else {
             let names: Vec<&String> = known.keys().collect();
             bail!("{} takes no `{key}`; it takes {names:?}", tool.name);
+        };
+        if let Some(expected) = mismatch(property, value) {
+            bail!("{}: `{key}` must be {expected}, not {value}", tool.name);
         }
     }
     for required in tool.required {
@@ -501,6 +543,7 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             int(a, "expect_version"),
             flag(a, "force").unwrap_or(false),
         )?),
+        "add_decision_note" => json!(spec.add_decision_note(&need(a, "id")?, &need(a, "text")?, text(a, "date"))?),
         "set_decision_status" => {
             json!(spec.set_decision_status(&need(a, "id")?, DecisionStatus::parse(&need(a, "status")?)?)?)
         }
@@ -537,6 +580,7 @@ pub fn call(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                 body: text(a, "body"),
                 status: text(a, "status").map(|s| MilestoneStatus::parse(&s)).transpose()?,
                 position: int(a, "position"),
+                evidence: text(a, "evidence"),
             },
         )?),
         "list_documents" => json!(
@@ -654,6 +698,31 @@ mod tests {
         assert!(error.contains("operation 2"), "{error}");
         assert!(spec.area("NAV").is_err());
         assert!(call(&mut spec, "add_area", &json!({"code": "X", "titel": "y"})).is_err());
+        // Text where a flag goes is refused, not read as false and lost.
+        let error = call(
+            &mut spec,
+            "add_decision",
+            &json!({"title": "Which?", "question": "Which DB?"}),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("must be a boolean"), "{error:#}");
+        assert!(call(&mut spec, "set_status", &json!({"ids": "SAFE-003", "status": "done"})).is_err());
+        // An accepted decision still takes a dated note.
+        let (_, outcome) = spec
+            .change("", |s| {
+                call(
+                    s,
+                    "add_decision_note",
+                    &json!({"id": "D-007", "text": "Scope narrowed.", "date": "2026-12-11"}),
+                )
+            })
+            .unwrap();
+        assert_eq!(outcome.changes, vec!["note on D-007"]);
+        let decisions = std::fs::read_to_string(project.join("spec/decisions.md")).unwrap();
+        assert!(
+            decisions.contains("**Note, 2026-12-11:** Scope narrowed."),
+            "{decisions}"
+        );
         std::fs::remove_dir_all(project).ok();
     }
 }

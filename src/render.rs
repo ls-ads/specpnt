@@ -80,7 +80,12 @@ pub fn path_of(slug: &str) -> String {
     match slug {
         README => "README.md".into(),
         REQUIREMENTS => "requirements/README.md".into(),
-        _ => format!("{slug}.md"),
+        // `folder/readme` is that folder's README.md: two names differing
+        // only in case would be one file on Windows and macOS.
+        _ => match slug.rsplit_once('/') {
+            Some((folder, last)) if last.eq_ignore_ascii_case("readme") => format!("{folder}/README.md"),
+            _ => format!("{slug}.md"),
+        },
     }
 }
 
@@ -110,11 +115,13 @@ hand.
 its reason.
 - Status runs proposed → accepted ({owner} agreed) → built (implemented and tested; the note cites what \
 proves it), or dropped with a reason.
-- Priority is must, should or could within the milestone named.
+- Priority is must, should or could within the milestone named. Several milestones may be current at once.
+- What proves a milestone built goes in a document under `built/` (such as `built/m0`), cited in the \
+milestone's evidence and in its requirements' notes.
 - A requirement is one testable sentence, with a Why where useful. **[said]** marks {owner}'s own words.
 - Anything inferred rather than heard from {owner} stays proposed until {owner} accepts it.
 - Decisions are `D-NNN` and open questions `Q-NNN`. An accepted decision is never edited: a newer one \
-supersedes it.
+supersedes it. A later remark on any decision is a dated note added to it.
 - `specpnt overview`, `specpnt req list --open`, `specpnt show ID` and `specpnt log` answer most questions."
     )
 }
@@ -279,6 +286,9 @@ fn decisions(s: &Snapshot) -> String {
         if !d.body.is_empty() {
             let _ = write!(text, "\n{}\n", d.body);
         }
+        for note in &d.notes {
+            let _ = write!(text, "\n**Note, {}:** {}\n", note.date, note.text);
+        }
     }
     text
 }
@@ -292,6 +302,9 @@ fn roadmap(s: &Snapshot) -> String {
         }
         if !m.body.is_empty() {
             let _ = write!(text, "\n{}\n", m.body);
+        }
+        if !m.evidence.is_empty() {
+            let _ = write!(text, "\n**Evidence:** {}\n", m.evidence);
         }
         let in_it: Vec<&Requirement> = s.requirements.iter().filter(|r| r.milestone == m.id).collect();
         if !in_it.is_empty() {
@@ -462,5 +475,12 @@ mod tests {
     fn line_endings_do_not_count_as_edits() {
         assert_eq!(hash("a\nb\n"), hash("a\r\nb\r\n"));
         assert_ne!(hash("a"), hash("b"));
+    }
+
+    #[test]
+    fn a_folder_readme_is_its_readme_and_never_collides_with_the_spec_readme() {
+        assert_eq!(path_of("evidence/run-1/readme"), "evidence/run-1/README.md");
+        assert_eq!(path_of("README"), "README.md");
+        assert!(check_slug("readme").is_err());
     }
 }
