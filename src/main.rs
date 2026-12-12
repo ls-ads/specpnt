@@ -1443,9 +1443,18 @@ fn view(args: &Args) -> Result<ExitCode> {
 }
 
 /// What `init` and `install git` did: JSON with --json, else lines.
+/// Said after an init that made no git repository: git is not made unasked
+/// (GIT-001), so the person is told in one line how to add it.
+const NO_GIT_YET: &str = "no git repository was made: add one with `specpnt init --git`, or `specpnt install git`";
+
 fn print_init(report: &Value, json_out: bool) {
+    let no_git = report.get("git").is_none();
     if json_out {
         print_json(report);
+        // A note, so on stderr: stdout holds the result alone (convention 6.1).
+        if no_git {
+            eprintln!("{NO_GIT_YET}");
+        }
         return;
     }
     println!("spec: {}", report["spec"].as_str().unwrap_or_default());
@@ -1461,6 +1470,9 @@ fn print_init(report: &Value, json_out: bool) {
              ones specpnt also writes.",
             files.len()
         );
+    }
+    if no_git {
+        println!("{NO_GIT_YET}");
     }
 }
 

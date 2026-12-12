@@ -1,0 +1,30 @@
+# Changelog
+
+## Unreleased
+
+Changes that can refuse, or say, what an earlier build did not:
+
+- On Linux and macOS, the per-user allowance is honoured only when the home
+  folder the operating system names exists, as AppData already had to on
+  Windows. Where it does not, powers are refused and the error says why
+  (SAFE-008).
+- An agent over MCP, or the CLI run by a script, can no longer:
+  - accept a decision that partly supersedes or amends the person's, or
+    resolves their question, without the person (SAFE-012);
+  - move a status the person set, whichever it is, proposed and open
+    included, or the status they gave a milestone (SAFE-012);
+  - revert an area or milestone edit once it holds the person's
+    requirements (SAFE-010);
+  - place accepted work "always", or take it out of "always" (CORE-025);
+  - run `render --force` or `--take-over` (SAFE-010).
+- No one marks a standing requirement built: it stays accepted (CORE-025).
+- The viewer starts only with a terminal for both input and output (SAFE-007).
+- Over MCP, no answer names an absolute folder: a folder is named by its last
+  part (MCP-015).
+- `req add` takes `--no-said` (CORE-016); the viewer's `?` help lists every
+  bound key (VIEW-003); an agent without the content power sees the
+  `standing` count (CORE-025).
+- A plain `specpnt init` ends with one line saying how to add git; under
+  `--json` that line goes to stderr (GIT-001).
+- A release is built only once every action in the workflows is pinned to a
+  commit.

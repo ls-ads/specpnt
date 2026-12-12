@@ -908,6 +908,36 @@ fn init_makes_the_spec_a_git_repository_the_project_ignores() {
     assert!(!git(&root.0, &["status", "--porcelain"]).contains("spec/"));
 }
 
+/// GIT-001 and CORE-018: a plain init makes no git repository unasked and
+/// says in one line how to add one; under --json that line is a note on
+/// stderr, and stdout holds the result alone.
+#[test]
+fn a_plain_init_makes_no_git_and_says_how_to_add_it() {
+    let root = Folder::new("initplain");
+    let said = specpnt(&root.0, &["init", "--name", "demo"]);
+    assert!(!root.0.join("spec/.git").exists());
+    let last = said.lines().last().unwrap_or_default();
+    assert!(
+        last.contains("specpnt init --git") && last.contains("specpnt install git"),
+        "{said}"
+    );
+
+    let other = Folder::new("initplainjson");
+    let output = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(&other.0)
+        .env_remove("SPECPNT_SPEC")
+        .args(["init", "--name", "demo", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    serde_json::from_str::<serde_json::Value>(stdout.trim()).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.trim().lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("specpnt install git"), "{stderr}");
+}
+
 /// GIT-001: `install git` adds git to a spec made without it.
 #[test]
 fn install_git_makes_an_existing_spec_a_git_repository() {
