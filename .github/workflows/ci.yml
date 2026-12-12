@@ -9,6 +9,22 @@ permissions:
   contents: read
 
 jobs:
+  # Family rule (from filepnt): every action is pinned to a full commit
+  # SHA, since a tag can be moved to other code. Local ./ actions excepted.
+  pins:
+    name: actions pinned
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Every uses is pinned to a commit
+        shell: bash
+        run: |
+          left=$(grep -nE '^\s*-?\s*uses:' .github/workflows/*.yml | grep -vE 'uses:\s*\./|@[0-9a-f]{40}([^0-9a-f]|$)' || true)
+          if [ -n "$left" ]; then
+            echo "not pinned to a 40-character commit SHA:"
+            echo "$left"
+            exit 1
+          fi
   test:
     name: test (${{ matrix.os }})
     strategy:
