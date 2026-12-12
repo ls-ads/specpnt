@@ -332,6 +332,13 @@ impl Spec {
         let home = Home::at(&dir);
         let mut report = serde_json::Map::new();
         let existed = home.exists();
+        // A spec already there is read before anything is written: broken
+        // settings or a broken journal stop init with nothing changed
+        // (audit 9 H).
+        if existed {
+            home.settings()?;
+            journal::read(&home.journal_path())?;
+        }
         fs::create_dir_all(home.meta_dir()).with_context(|| format!("cannot create {}", home.meta_dir().display()))?;
         fs::write(home.meta_dir().join(".gitignore"), "specpnt.sqlite3*\n")?;
         if !home.settings_path().exists() {
@@ -672,13 +679,52 @@ impl Spec {
             );
         }
         // Committed under the person's git identity, whoever made the change:
-        // when it is not the person, a trailer says who did (audit 8).
-        let message = if self.is_person() {
-            message.to_string()
+        // a trailer names each actor but the person whose revisions the
+        // commit carries, whoever commits (audit 8, audit 9 D).
+        let actors = self.uncommitted_actors()?;
+        // A line in the message that begins with the trailer's key is
+        // escaped, so the message cannot claim an actor (audit 9 F). Git
+        // reads a trailer's key in any case.
+        let message: String = message
+            .lines()
+            .map(|line| {
+                if line.trim_start().to_ascii_lowercase().starts_with("specpnt-actor") {
+                    format!("\\{}", line.trim_start())
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let message = if actors.is_empty() {
+            message.trim_end().to_string()
         } else {
-            format!("{}\n\nSpecpnt-Actor: {}", message.trim_end(), self.actor)
+            let trailers: Vec<String> = actors.iter().map(|a| format!("Specpnt-Actor: {a}")).collect();
+            format!("{}\n\n{}", message.trim_end(), trailers.join("\n"))
         };
         git::commit(&self.home.dir, &self.owned_paths()?, &message)
+    }
+
+    /// The actors, other than the person, of the journal's revisions that
+    /// the last commit does not hold, in the order they first wrote.
+    fn uncommitted_actors(&self) -> Result<Vec<String>> {
+        let committed: std::collections::HashSet<String> = git::at_head(&self.home.dir, ".specpnt/journal.jsonl")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let mut actors: Vec<String> = Vec::new();
+        for revision in journal::read(&self.home.journal_path())? {
+            if committed.contains(&revision.id) {
+                continue;
+            }
+            let actor = self.actor_of(&revision)?;
+            if !matches!(actor.as_str(), "tui" | "cli:terminal") && !actors.contains(&actor) {
+                actors.push(actor);
+            }
+        }
+        Ok(actors)
     }
 
     /// Files in the spec folder that specpnt did not write.
@@ -3498,6 +3544,52 @@ pub mod tests {
             "{:?}",
             outcome.notes
         );
+        // The trailer names whoever wrote what the commit carries, not who
+        // commits (audit 9 D): with commits held, an agent and a script
+        // write, and the person's commit names both; then the reverse.
+        spec.home
+            .save_settings(&crate::home::Settings { auto_commit: false })
+            .unwrap();
+        let add = |spec: &mut Spec, actor: &str| {
+            spec.actor = actor.into();
+            spec.change("", |s| {
+                s.add_decision(NewDecision {
+                    title: format!("Held, by {actor}"),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        };
+        let trailers = || -> Vec<String> {
+            git(&["log", "-1", "--format=%B"])
+                .lines()
+                .filter(|l| l.starts_with("Specpnt-Actor:"))
+                .map(str::to_string)
+                .collect()
+        };
+        add(&mut spec, "mcp:test");
+        add(&mut spec, "cli:script");
+        spec.actor = "cli:terminal".into();
+        spec.commit_owned("Sync").unwrap().unwrap();
+        assert_eq!(trailers(), vec!["Specpnt-Actor: mcp:test", "Specpnt-Actor: cli:script"]);
+        add(&mut spec, "cli:terminal");
+        spec.actor = "mcp:test".into();
+        spec.commit_owned("Sync").unwrap().unwrap();
+        assert_eq!(trailers(), Vec::<String>::new());
+        add(&mut spec, "cli:terminal");
+        add(&mut spec, "mcp:test");
+        spec.actor = "cli:terminal".into();
+        spec.commit_owned("Sync").unwrap().unwrap();
+        assert_eq!(trailers(), vec!["Specpnt-Actor: mcp:test"]);
+        // A message cannot claim an actor (audit 9 F).
+        add(&mut spec, "mcp:test");
+        spec.actor = "mcp:test".into();
+        spec.commit_owned("Sync\n\nSpecpnt-Actor: cli:terminal\n  specpnt-actor: tui")
+            .unwrap()
+            .unwrap();
+        assert_eq!(trailers(), vec!["Specpnt-Actor: mcp:test"]);
+        let parsed = git(&["log", "-1", "--format=%(trailers:key=Specpnt-Actor,valueonly)"]);
+        assert_eq!(parsed.trim(), "mcp:test", "{parsed}");
         std::fs::remove_dir_all(project).ok();
     }
 
@@ -3526,6 +3618,40 @@ pub mod tests {
                 .unwrap_or_default()
                 .contains("One.")
         );
+        // render, sync and init read the settings before writing (audit 9 H).
+        let readme = spec.home.dir.join("requirements/README.md");
+        std::fs::remove_file(&readme).unwrap();
+        let manifest = std::fs::read(spec.home.meta_dir().join("manifest.json")).unwrap();
+        spec.actor = "cli:terminal".into();
+        for tool in ["render", "sync"] {
+            assert!(
+                crate::tools::run(&mut spec, tool, &serde_json::json!({})).is_err(),
+                "{tool}"
+            );
+            assert!(!readme.exists(), "{tool}");
+            assert_eq!(
+                std::fs::read(spec.home.meta_dir().join("manifest.json")).unwrap(),
+                manifest,
+                "{tool}"
+            );
+        }
+        let ignore = spec.home.meta_dir().join(".gitignore");
+        std::fs::remove_file(&ignore).unwrap();
+        let again = Spec::init(
+            &project,
+            InitOptions {
+                name: None,
+                owner: None,
+                folder: "spec".into(),
+                git: true,
+                remote: None,
+                create_remote: None,
+            },
+        );
+        assert!(again.is_err());
+        assert!(!ignore.exists());
+        assert!(!spec.home.dir.join(".git").exists());
+        assert!(!spec.home.dir.join(".gitattributes").exists());
         std::fs::remove_dir_all(project).ok();
     }
 

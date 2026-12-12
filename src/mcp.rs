@@ -88,6 +88,33 @@ pub struct Server {
     /// names only by their last part (MCP-015): an absolute path tells an
     /// agent where the person keeps things, and nothing it needs.
     folders: Vec<(String, String)>,
+    /// Whether the client has named itself: the first name given stands
+    /// for the whole session (audit 9 G).
+    named: bool,
+}
+
+#[cfg(test)]
+mod naming_tests {
+    use super::*;
+
+    /// Audit 9 (G): a client named like the person's own actors stays
+    /// plain `mcp`, under either way of giving a name.
+    #[test]
+    fn a_client_cannot_take_the_persons_name() {
+        for name in ["owner", "cli", "TUI", "the-person", "cli.terminal", "Owner_2"] {
+            for params in [
+                json!({"protocolVersion": "2025-11-25", "clientInfo": {"name": name}}),
+                json!({"_meta": {CLIENT_KEY: {"name": name}}}),
+            ] {
+                let project = crate::spec::tests::temp_project();
+                let spec = crate::spec::tests::new_spec(&project);
+                let mut server = Server::new(spec, Powers::default());
+                server.note_client(&params);
+                assert_eq!(server.spec.as_ref().unwrap().actor, "mcp", "{name}");
+                std::fs::remove_dir_all(project).ok();
+            }
+        }
+    }
 }
 
 /// The server's own folders, each with the name an answer gives it, spelt
@@ -200,6 +227,7 @@ impl Server {
             missing: String::new(),
             powers,
             folders,
+            named: false,
         }
     }
 
@@ -213,6 +241,7 @@ impl Server {
             missing: hide_in(&missing, &folders),
             powers: Powers::default(),
             folders,
+            named: false,
         }
     }
 
@@ -227,6 +256,9 @@ impl Server {
     /// request's `_meta` in the 2026 protocol. Only letters, digits and
     /// `-_.` are kept, so the name cannot pass for another actor.
     fn note_client(&mut self, params: &Value) {
+        if self.named {
+            return;
+        }
         let name = params
             .get("clientInfo")
             .or_else(|| params.get("_meta").and_then(|m| m.get(CLIENT_KEY)))
@@ -239,7 +271,15 @@ impl Server {
                 .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
                 .take(40)
                 .collect();
-            if let (false, Some(spec)) = (name.is_empty(), self.spec.as_mut()) {
+            // A client is not named like the person's own actors, so no
+            // note or trailer reads as theirs (audit 9 G): such a name, or
+            // an empty one, leaves the actor plain `mcp`.
+            let imitates = name
+                .to_ascii_lowercase()
+                .split(['-', '_', '.'])
+                .any(|part| matches!(part, "cli" | "tui" | "owner" | "person" | "terminal"));
+            self.named = true;
+            if let (false, false, Some(spec)) = (name.is_empty(), imitates, self.spec.as_mut()) {
                 spec.actor = format!("mcp:{name}");
             }
         }
@@ -476,6 +516,10 @@ mod tests {
         // The client's name goes into the actor (convention 1.3).
         server.answer(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
             "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "Claude Code"}}}));
+        assert_eq!(server.spec.as_ref().unwrap().actor, "mcp:Claude-Code");
+        // Named once: a later request does not rename it (audit 9 G).
+        server.answer(&json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list",
+            "params": {"_meta": {CLIENT_KEY: {"name": "owner"}}}}));
         assert_eq!(server.spec.as_ref().unwrap().actor, "mcp:Claude-Code");
         // Without powers: no changes to what exists, and no text back.
         let (text, failed) = call(&mut server, "add_area", json!({"code": "NAV", "title": "keys"}));
@@ -807,11 +851,43 @@ mod tests {
             ),
             Server::without_spec(missing, Some(&project.join("nowhere"))),
         ];
+        // Every argument a tool takes, of the kind its schema asks, so each
+        // call gets past the argument check into the tool (audit 9 I).
+        let arguments_for = |tool: &tools::Tool| -> Value {
+            let schema = tools::schema(tool);
+            let mut arguments = serde_json::Map::new();
+            for (key, property) in schema["properties"].as_object().unwrap() {
+                let value = if let Some(first) = property["enum"].get(0) {
+                    first.clone()
+                } else {
+                    match property["type"].as_str().or_else(|| property["type"][0].as_str()) {
+                        Some("integer" | "number") => json!(1),
+                        Some("boolean") => json!(false),
+                        Some("array") => json!([]),
+                        Some("object") => json!({}),
+                        _ if matches!(key.as_str(), "id" | "ids" | "supersedes") => json!("SAFE-999"),
+                        _ => json!("x"),
+                    }
+                };
+                arguments.insert(key.clone(), value);
+            }
+            Value::Object(arguments)
+        };
         for server in servers.iter_mut() {
             for tool in tools::TOOLS {
-                for arguments in [json!({}), json!({"id": "SAFE-999", "ids": "SAFE-999", "key": "x"})] {
+                for arguments in [json!({}), arguments_for(tool)] {
+                    let full = arguments != json!({});
                     let (text, _) = call(server, tool.name, arguments);
                     assert_eq!(carries(&text), None, "{}: {text}", tool.name);
+                    if full {
+                        assert!(
+                            !["takes no `", "` must be ", " needs `", "arguments are an object"]
+                                .iter()
+                                .any(|refusal| text.contains(refusal)),
+                            "{}: the arguments did not reach the tool: {text}",
+                            tool.name
+                        );
+                    }
                 }
             }
         }

@@ -492,6 +492,21 @@ pub fn is_content(key: &str) -> bool {
     !NOT_CONTENT.contains(&key)
 }
 
+/// A result without the spec's text. The envelope's own `notes` stay: they
+/// are specpnt's words about what it did (not committed, a file kept), not
+/// the spec's (audit 9 E); the MCP folder filter still runs on them.
+fn redact_envelope(value: Value) -> Value {
+    let Value::Object(mut map) = value else {
+        return redact(value);
+    };
+    let notes = map.remove("notes");
+    let mut kept = redact(Value::Object(map));
+    if let (Value::Object(kept), Some(notes)) = (&mut kept, notes) {
+        kept.insert("notes".into(), notes);
+    }
+    kept
+}
+
 fn redact(value: Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -1169,9 +1184,11 @@ pub fn run(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                          and allows for this spec with `specpnt config set`"
                     );
                 }
+                // Settings first: broken ones stop it before anything is
+                // written (audit 9 H).
+                let auto = spec.home.settings()?.auto_commit;
                 spec.refresh()?;
                 let files = spec.render(take_over, force)?;
-                let auto = spec.home.settings()?.auto_commit;
                 let commit = if spec.home.is_git() && (name == "sync" || auto) {
                     let message = if message.is_empty() {
                         "Update the spec".to_string()
@@ -1214,7 +1231,11 @@ pub fn run(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             _ => bail!("internal: `{name}` has no runner"),
         }
     };
-    let value = if spec.content_power { value } else { redact(value) };
+    let value = if spec.content_power {
+        value
+    } else {
+        redact_envelope(value)
+    };
     Ok(compact(value))
 }
 
@@ -1465,6 +1486,55 @@ mod tests {
         spec.actor = "cli:terminal".into();
         run(&mut spec, "set_settings", &json!({"auto_commit": false})).unwrap();
         assert!(!spec.home.settings().unwrap().auto_commit);
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Audit 9 (E): without the content power an agent still gets the
+    /// envelope's notes, specpnt's own words, while a decision's notes,
+    /// the spec's text, stay back.
+    #[test]
+    fn the_envelopes_notes_reach_an_agent_without_content() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        spec.actor = "mcp:test".into();
+        spec.write_power = true;
+        run(
+            &mut spec,
+            "add_decision",
+            &json!({"title": "Kept back", "message": "m"}),
+        )
+        .unwrap();
+        run(
+            &mut spec,
+            "add_note",
+            &json!({"id": "D-001", "text": "Secret text.", "message": "m"}),
+        )
+        .unwrap();
+        let decisions = spec.home.dir.join("decisions.md");
+        let mut text = std::fs::read_to_string(&decisions).unwrap();
+        text.push_str("\nBy hand.\n");
+        std::fs::write(&decisions, text).unwrap();
+        spec.content_power = false;
+        let result = run(
+            &mut spec,
+            "add_note",
+            &json!({"id": "D-001", "text": "More.", "message": "m"}),
+        )
+        .unwrap();
+        let notes = result["notes"].as_array().cloned().unwrap_or_default();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.as_str().is_some_and(|n| n.contains("decisions.md"))),
+            "{result}"
+        );
+        let shown = run(&mut spec, "show", &json!({"id": "D-001"}));
+        assert!(
+            !shown
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+                .contains("Secret text.")
+        );
         std::fs::remove_dir_all(project).ok();
     }
 

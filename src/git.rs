@@ -187,6 +187,16 @@ pub fn remote_url(dir: &Path) -> Option<String> {
     run(command, "read the remote").ok().map(|o| text(&o))
 }
 
+/// A file as the last commit holds it; None before the first commit or
+/// when the commit does not hold it.
+pub fn at_head(dir: &Path, path: &str) -> Option<String> {
+    let mut command = git(dir);
+    command.args(["show", &format!("HEAD:{path}")]);
+    run(command, "read the last commit")
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
 pub fn add_remote(dir: &Path, url: &str) -> Result<()> {
     let mut command = git(dir);
     command.args(["remote", "add", "origin", url]);
