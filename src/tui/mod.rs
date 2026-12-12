@@ -2311,7 +2311,8 @@ mod tests {
     /// The keys `normal_key` binds, read from its own source, each as the
     /// help writes it.
     fn bound_keys() -> Vec<String> {
-        let source = include_str!("mod.rs");
+        // A checkout may have CRLF line endings (Windows CI does).
+        let source = include_str!("mod.rs").replace("\r\n", "\n");
         let start = source.find("fn normal_key(").unwrap();
         let end = start + source[start..].find("\n}\n").unwrap();
         let body = &source[start..end];
