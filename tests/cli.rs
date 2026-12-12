@@ -2,10 +2,101 @@
 //! elsewhere and rebuilt from what was committed.
 
 use std::{
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
 };
+
+/// Every program a test starts runs confined (family rule): PATH names only
+/// a folder of stand-ins, and every home and config folder is inside the
+/// tests' own temporary folder, so a mistake cannot reach the person's own
+/// programs (a real gh, an agent host) or settings. The one real program
+/// is git, reached through a stand-in that runs it by its full path.
+struct Sandbox {
+    home: PathBuf,
+    bin: PathBuf,
+}
+
+fn sandbox() -> &'static Sandbox {
+    static SANDBOX: OnceLock<Sandbox> = OnceLock::new();
+    SANDBOX.get_or_init(|| {
+        let root = std::env::temp_dir().join(format!("specpnt-cli-sandbox-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (home, bin) = (root.join("home"), root.join("bin"));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(exe("git")))
+            .find(|path| path.is_file())
+            // On Windows, Git's cmd\\git.exe launcher finds its own sh and
+            // helpers without PATH; a push to a folder needs them.
+            .map(|git| {
+                git.ancestors()
+                    .map(|dir| dir.join("cmd").join("git.exe"))
+                    .find(|path| cfg!(windows) && path.is_file())
+                    .unwrap_or(git)
+            })
+            .expect("the tests need git");
+        let source = root.join("git.rs");
+        fs::write(
+            &source,
+            format!(
+                "fn main() {{\n    let status = std::process::Command::new({git:?})\n        \
+                 .args(std::env::args_os().skip(1))\n        .status()\n        .expect(\"git\");\n    \
+                 std::process::exit(status.code().unwrap_or(1));\n}}\n"
+            ),
+        )
+        .unwrap();
+        build(&source, &bin.join(exe("git")));
+        Sandbox { home, bin }
+    })
+}
+
+/// Build a stand-in program from one Rust file. rustc runs unconfined, by
+/// its full path: it only compiles, and needs the host's linker.
+fn build(source: &Path, program: &Path) {
+    let rustc = Path::new(env!("CARGO")).with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    let built = Command::new(&rustc)
+        .arg(source)
+        .arg("-o")
+        .arg(program)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+}
+
+/// `program`, confined to the sandbox.
+fn confined(program: impl AsRef<OsStr>) -> Command {
+    let sandbox = sandbox();
+    let mut command = Command::new(program);
+    command.env("PATH", &sandbox.bin);
+    for var in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+    ] {
+        command.env(var, &sandbox.home);
+    }
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", sandbox.home.join(".gitconfig"))
+        // The debug binary's allowance folder, unless a test names its own.
+        .env("SPECPNT_TEST_OS_HOME", &sandbox.home)
+        .env("VISUAL", "no-editor-in-tests")
+        .env("EDITOR", "no-editor-in-tests")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("SPECPNT_SPEC");
+    command
+}
 
 struct Folder(PathBuf);
 
@@ -25,7 +116,7 @@ impl Drop for Folder {
 }
 
 fn specpnt(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+    let output = confined(env!("CARGO_BIN_EXE_specpnt"))
         .current_dir(dir)
         .env_remove("SPECPNT_SPEC")
         .args(args)
@@ -40,7 +131,11 @@ fn specpnt(dir: &Path, args: &[&str]) -> String {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git").current_dir(dir).args(args).output().unwrap();
+    let output = confined(sandbox().bin.join(format!("git{}", std::env::consts::EXE_SUFFIX)))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "git {args:?}: {}",
@@ -105,7 +200,7 @@ fn a_spec_is_committed_as_it_changes_and_a_clone_rebuilds_it() {
         "# Hand-written decisions\n"
     );
     // Taking them over is the person's, so a script is refused (audit 6)...
-    let refused = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+    let refused = confined(env!("CARGO_BIN_EXE_specpnt"))
         .current_dir(&project)
         .env_remove("SPECPNT_SPEC")
         .args(["render", "--take-over"])
@@ -164,7 +259,7 @@ fn the_mcp_server_answers_on_stdio() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_requirement","arguments":{"area":"CORE","statement":"One."}}}"#,
         "\n"
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+    let mut child = confined(env!("CARGO_BIN_EXE_specpnt"))
         .current_dir(&root.0)
         .args(["mcp"])
         .stdin(std::process::Stdio::piped())
@@ -197,7 +292,7 @@ fn the_mcp_server_starts_where_there_is_no_spec() {
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"add_requirement","arguments":{"area":"CORE","statement":"One."}}}"#,
         "\n"
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+    let mut child = confined(env!("CARGO_BIN_EXE_specpnt"))
         .current_dir(&root.0)
         .env_remove("SPECPNT_SPEC")
         .args(["mcp", "--allow-write"])
@@ -295,7 +390,7 @@ fn a_power_needs_both_the_launch_flag_and_the_per_user_allowance() {
     let home = root.0.join("home");
     specpnt(&project, &["init", "--name", "demo"]);
     let start = |args: &[&str]| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+        let mut child = confined(env!("CARGO_BIN_EXE_specpnt"))
             .current_dir(&project)
             .env_remove("SPECPNT_SPEC")
             // Where the allowance would be if the environment could move
@@ -456,7 +551,7 @@ fn the_table_the_manifest_and_the_help_agree() {
 fn rebuild_needs_the_name_typed_on_a_terminal() {
     let root = Folder::new("rebuild");
     specpnt(&root.0, &["init", "--name", "demo"]);
-    let output = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+    let output = confined(env!("CARGO_BIN_EXE_specpnt"))
         .current_dir(&root.0)
         .env_remove("SPECPNT_SPEC")
         .args(["rebuild"])
@@ -476,7 +571,7 @@ fn only_a_terminal_marks_revisions_as_agent_work() {
     let root = Folder::new("author");
     specpnt(&root.0, &["init", "--name", "demo"]);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_specpnt"))
+        confined(env!("CARGO_BIN_EXE_specpnt"))
             .current_dir(&root.0)
             .env_remove("SPECPNT_SPEC")
             .args(args)
@@ -501,7 +596,7 @@ fn only_a_terminal_marks_revisions_as_agent_work() {
     assert_eq!(done.status.code(), Some(2), "never to the person");
     let done = run(&["author", "set", "--from", "cli:terminal", "--to", "cli:script"]);
     assert!(!done.status.success());
-    let mcp = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+    let mcp = confined(env!("CARGO_BIN_EXE_specpnt"))
         .current_dir(&root.0)
         .args(["tools", "--json"])
         .output()
@@ -512,7 +607,7 @@ fn only_a_terminal_marks_revisions_as_agent_work() {
 
 /// The binary run with stdin not a terminal, whatever its exit.
 fn run(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_specpnt"))
+    confined(env!("CARGO_BIN_EXE_specpnt"))
         .current_dir(dir)
         .env_remove("SPECPNT_SPEC")
         .args(args)
@@ -524,7 +619,7 @@ fn run(dir: &Path, args: &[&str]) -> std::process::Output {
 /// `specpnt mcp` with these arguments and environment, sent one JSON-RPC
 /// request per line; its output once stdin closes.
 fn serve(dir: &Path, args: &[&str], env: &[(&str, &Path)], requests: &[serde_json::Value]) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_specpnt"));
+    let mut command = confined(env!("CARGO_BIN_EXE_specpnt"));
     command
         .current_dir(dir)
         .env_remove("SPECPNT_SPEC")
@@ -871,7 +966,7 @@ fn marking_revisions_from_a_script_is_refused_saying_why() {
 /// Run specpnt with a commit identity in the environment, since a fresh
 /// spec repository has none of its own.
 fn specpnt_committing(dir: &Path, args: &[&str], path: Option<&std::ffi::OsStr>) -> String {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_specpnt"));
+    let mut command = confined(env!("CARGO_BIN_EXE_specpnt"));
     command
         .current_dir(dir)
         .env_remove("SPECPNT_SPEC")
@@ -923,7 +1018,7 @@ fn a_plain_init_makes_no_git_and_says_how_to_add_it() {
     );
 
     let other = Folder::new("initplainjson");
-    let output = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+    let output = confined(env!("CARGO_BIN_EXE_specpnt"))
         .current_dir(&other.0)
         .env_remove("SPECPNT_SPEC")
         .args(["init", "--name", "demo", "--json"])
@@ -973,17 +1068,10 @@ fn init_asks_gh_for_a_private_remote() {
 "#,
     )
     .unwrap();
-    let rustc = Path::new(env!("CARGO")).with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
-    let built = Command::new(&rustc)
-        .arg(&source)
-        .arg("-o")
-        .arg(bin.join(format!("gh{}", std::env::consts::EXE_SUFFIX)))
-        .output()
-        .unwrap();
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-    let mut path = vec![bin.clone()];
-    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-    let path = std::env::join_paths(path).unwrap();
+    build(&source, &bin.join(format!("gh{}", std::env::consts::EXE_SUFFIX)));
+    // The stand-in gh and the sandbox's git, and nothing else: were the
+    // stand-in missing, no real gh could be found in its place.
+    let path = std::env::join_paths([bin.clone(), sandbox().bin.clone()]).unwrap();
 
     let project = root.0.join("project");
     fs::create_dir_all(&project).unwrap();

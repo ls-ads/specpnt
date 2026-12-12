@@ -3084,7 +3084,7 @@ pub mod tests {
         fs::create_dir_all(&dir).unwrap();
         git::init(&dir).unwrap();
         let config = |key: &str, value: &str| {
-            let ok = std::process::Command::new("git")
+            let ok = crate::git::sandbox::command("git")
                 .arg("-C")
                 .arg(&dir)
                 .args(["config", key, value])

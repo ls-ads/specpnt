@@ -507,7 +507,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         crate::git::init(&dir).unwrap();
         let git = |args: &[&str]| {
-            let ok = std::process::Command::new("git")
+            let ok = crate::git::sandbox::command("git")
                 .arg("-C")
                 .arg(&dir)
                 .args(args)
@@ -684,7 +684,7 @@ mod tests {
         let project = temp_project();
         let spec = git_spec(&project);
         let missing = project.join("no-such-remote.git");
-        let added = std::process::Command::new("git")
+        let added = crate::git::sandbox::command("git")
             .arg("-C")
             .arg(project.join("spec"))
             .args(["remote", "add", "origin"])

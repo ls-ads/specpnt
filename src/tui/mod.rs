@@ -2418,7 +2418,7 @@ mod tests {
     }
 
     fn git(dir: &std::path::Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
+        let output = crate::git::sandbox::command("git")
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -2467,7 +2467,9 @@ mod tests {
 
         press(&mut app, &mut spec, "Sy");
         let head = git(&dir, &["rev-parse", "HEAD"]);
-        assert_eq!(git(&remote, &["rev-parse", "main"]), head);
+        // The spec's own branch, whatever git names a new one by default.
+        let branch = git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        assert_eq!(git(&remote, &["rev-parse", branch.trim()]), head);
         assert!(
             app.note.as_ref().is_some_and(|(n, warn)| n.contains("pushed") && !warn),
             "{:?}",

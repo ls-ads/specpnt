@@ -14,11 +14,107 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 fn git(dir: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = program("git");
     command.arg("-C").arg(dir);
     // A commit must not wait on an editor or a pager nobody can see.
     command.env("GIT_TERMINAL_PROMPT", "0").env("GIT_PAGER", "cat");
     command
+}
+
+/// The program by name, found on PATH.
+#[cfg(not(test))]
+fn program(name: &str) -> Command {
+    Command::new(name)
+}
+
+/// In tests, confined (family rule): see `sandbox`.
+#[cfg(test)]
+fn program(name: &str) -> Command {
+    sandbox::command(name)
+}
+
+/// Tests start host programs only here: the real git by its full path, any
+/// other program only as a stand-in from a folder that holds nothing else,
+/// PATH naming that folder alone, and every home and config folder inside
+/// the test's own temporary folder. A mistake in a test then cannot reach
+/// the person's own programs (a real gh, an agent host) or settings.
+#[cfg(test)]
+pub(crate) mod sandbox {
+    use std::{path::PathBuf, process::Command, sync::OnceLock};
+
+    struct Sandbox {
+        root: PathBuf,
+        git: PathBuf,
+    }
+
+    fn sandbox() -> &'static Sandbox {
+        static SANDBOX: OnceLock<Sandbox> = OnceLock::new();
+        SANDBOX.get_or_init(|| {
+            let root = std::env::temp_dir().join(format!("specpnt-lib-sandbox-{}", std::process::id()));
+            for dir in ["home", "bin"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            let name = format!("git{}", std::env::consts::EXE_SUFFIX);
+            let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|dir| dir.join(&name))
+                .find(|path| path.is_file())
+                .map(launcher)
+                .expect("the tests need git");
+            Sandbox { root, git }
+        })
+    }
+
+    /// On Windows, Git's `cmd\\git.exe` launcher, which finds its own `sh`
+    /// and helpers without PATH: a push to a folder needs them.
+    pub fn launcher(git: PathBuf) -> PathBuf {
+        git.ancestors()
+            .map(|dir| dir.join("cmd").join("git.exe"))
+            .find(|path| cfg!(windows) && path.is_file())
+            .unwrap_or(git)
+    }
+
+    /// The test's own home folder.
+    pub fn home() -> PathBuf {
+        sandbox().root.join("home")
+    }
+
+    /// `name` confined: git is the real one, anything else a stand-in.
+    pub fn command(name: &str) -> Command {
+        let sandbox = sandbox();
+        let bin = sandbox.root.join("bin");
+        let mut command = if name == "git" {
+            Command::new(&sandbox.git)
+        } else {
+            Command::new(bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+        };
+        confine(&mut command, &bin);
+        command
+    }
+
+    /// PATH to `bin` alone; the home and config folders to the sandbox.
+    pub fn confine(command: &mut Command, bin: &std::path::Path) {
+        let home = home();
+        command.env("PATH", bin);
+        for var in [
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+        ] {
+            command.env(var, &home);
+        }
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+            .env("VISUAL", "no-editor-in-tests")
+            .env("EDITOR", "no-editor-in-tests")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN");
+    }
 }
 
 /// git failed. Its own message can name the remote's address or the
@@ -196,7 +292,7 @@ pub fn ahead_behind(dir: &Path) -> Option<(u32, u32)> {
 
 /// Create a private GitHub repository with `gh` and return its URL.
 pub fn create_github_repo(name: &str, description: &str) -> Result<String> {
-    let output = Command::new("gh")
+    let output = program("gh")
         .args(["repo", "create", name, "--private", "--description", description])
         .output()
         .context("cannot run gh: install the GitHub CLI and run `gh auth login`")?;
