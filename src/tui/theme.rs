@@ -277,8 +277,14 @@ impl Theme {
 /// person is told why rather than kept from their work.
 pub fn load() -> (Theme, Option<String>) {
     let var = |name: &str| std::env::var(name).ok();
-    let depth = detect_depth(&var);
-    let Some(path) = folders::config_dir().map(|dir| dir.join("colors.ini")) else {
+    load_from(folders::config_dir().as_deref(), &var)
+}
+
+/// `load` with the config folder and the environment given, so it is
+/// tested without touching the person's own.
+fn load_from(config_dir: Option<&Path>, var: &dyn Fn(&str) -> Option<String>) -> (Theme, Option<String>) {
+    let depth = detect_depth(var);
+    let Some(path) = config_dir.map(|dir| dir.join("colors.ini")) else {
         return (Theme::catppuccin_mocha().for_depth(depth), None);
     };
     let (theme, problem) = match read_colors(&path) {
@@ -485,6 +491,84 @@ mod tests {
                 .contains("there is no colour `bogus`")
         );
         assert!(parse_colors("just words").is_err());
+    }
+
+    /// LOOK-001, CORE-020: colors.ini is read from the per-user config
+    /// folder; with no file, or no folder, the theme is Catppuccin Mocha;
+    /// NO_COLOR turns colour off whatever the file says.
+    #[test]
+    fn colors_ini_in_the_config_folder_sets_the_theme_and_mocha_is_the_default() {
+        let dir = std::env::temp_dir().join(format!("specpnt-colors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let truecolor = env(&[("COLORTERM", "truecolor")]);
+
+        // No file in the folder, and no folder at all: Mocha, and nothing to say.
+        assert_eq!(load_from(Some(&dir), &truecolor), (Theme::catppuccin_mocha(), None));
+        assert_eq!(load_from(None, &truecolor), (Theme::catppuccin_mocha(), None));
+
+        // The file in the folder is what sets the theme and its slots.
+        std::fs::write(dir.join("colors.ini"), "theme = nord\nred = #010203\n").unwrap();
+        let (theme, problem) = load_from(Some(&dir), &truecolor);
+        assert_eq!(problem, None);
+        assert_eq!((theme.text, theme.red), (Theme::nord().text, Color::Rgb(1, 2, 3)));
+
+        // NO_COLOR wins over the file.
+        let (plain, _) = load_from(Some(&dir), &env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")]));
+        assert!(plain.no_color);
+        assert_eq!(plain.red, Color::Reset);
+
+        // A file that cannot be used falls back to Mocha and says where.
+        std::fs::write(dir.join("colors.ini"), "theme = nope\n").unwrap();
+        let (theme, problem) = load_from(Some(&dir), &truecolor);
+        assert_eq!(theme, Theme::catppuccin_mocha());
+        assert!(problem.is_some_and(|p| p.contains("colors.ini")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// LOOK-001: the family's themes and slots, by the names the siblings
+    /// (modelpnt's theme module) give them, with Mocha first.
+    #[test]
+    fn the_built_in_themes_and_slots_are_the_familys() {
+        assert_eq!(
+            BUILT_IN,
+            [
+                "catppuccin-mocha",
+                "catppuccin-macchiato",
+                "catppuccin-frappe",
+                "catppuccin-latte",
+                "tokyo-night",
+                "gruvbox-dark",
+                "nord",
+                "rose-pine",
+            ]
+        );
+        // Each slot is set by its own name, and nothing else is.
+        let slots = [
+            "text", "subtext", "overlay", "surface2", "surface0", "crust", "mauve", "red", "peach", "green", "teal",
+            "blue",
+        ];
+        for (n, slot) in slots.iter().enumerate() {
+            let theme = parse_colors(&format!("{slot} = #0000{:02x}", n + 1)).unwrap();
+            let all = [
+                theme.text,
+                theme.subtext,
+                theme.overlay,
+                theme.surface2,
+                theme.surface0,
+                theme.crust,
+                theme.mauve,
+                theme.red,
+                theme.peach,
+                theme.green,
+                theme.teal,
+                theme.blue,
+            ];
+            assert_eq!(all[n], Color::Rgb(0, 0, n as u8 + 1), "{slot}");
+            let set = all.iter().filter(|c| matches!(c, Color::Rgb(0, 0, _))).count();
+            assert_eq!(set, 1, "{slot}");
+        }
+        assert_eq!(parse_colors("accent = #000001").unwrap().mauve, Color::Rgb(0, 0, 1));
     }
 
     #[test]
