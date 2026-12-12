@@ -249,6 +249,28 @@ mod tests {
         assert!(!messages.iter().any(|m| m.contains("UTF-8")));
         assert!(messages.iter().any(|m| m.contains("what proves it")));
         assert!(messages.iter().any(|m| m.contains("no milestone")));
+        // GIT-003: the files read without specpnt, the README first.
+        let readme = std::fs::read_to_string(project.join("spec/README.md")).unwrap();
+        assert!(readme.contains("## Read order") && readme.contains("## How this spec is kept"));
+        // CHECK-001: a file edited by hand, and a journal that lost revisions.
+        let roadmap = project.join("spec/roadmap.md");
+        std::fs::write(&roadmap, std::fs::read_to_string(&roadmap).unwrap() + "\nBy hand.\n").unwrap();
+        std::fs::write(spec.home.journal_path(), "").unwrap();
+        let messages: Vec<String> = check(&spec)
+            .unwrap()
+            .iter()
+            .map(|f| format!("{} {}", f.key, f.message))
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("roadmap.md") && m.contains("edited by hand")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("not in the journal")),
+            "{messages:?}"
+        );
         std::fs::remove_dir_all(project).ok();
     }
 
