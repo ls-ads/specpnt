@@ -275,6 +275,10 @@ impl Link {
 pub struct DecisionNote {
     pub date: String,
     pub text: String,
+    /// Who added it, when not the person (audit 8): notes from before
+    /// this was recorded have none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub actor: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

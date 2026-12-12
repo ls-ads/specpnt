@@ -420,14 +420,16 @@ mod tests {
             s.add_requirement(req(""))?;
             s.set_status("SAFE-005", crate::model::Status::Accepted, None, None)?;
             s.set_status("SAFE-005", crate::model::Status::Built, Some("Reviewed.".into()), None)?;
-            s.update_requirement(
+            // No route makes a standing requirement built any more (audit
+            // 8), but a spec from before may hold one: recorded directly.
+            let mut r = s.requirement("SAFE-005")?;
+            r.milestone = String::new();
+            r.placement = "always".into();
+            s.record(
+                crate::model::REQUIREMENT,
                 "SAFE-005",
-                crate::spec::RequirementEdit {
-                    milestone: Some(String::new()),
-                    placement: Some("always".into()),
-                    ..Default::default()
-                },
-                None,
+                Some(serde_json::to_value(&r)?),
+                "as older specs hold it".into(),
             )?;
             Ok(())
         })

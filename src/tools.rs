@@ -1186,6 +1186,12 @@ pub fn run(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                 json!({"result": {"pushed": pushed.is_some()}, "changed": {"files": files, "commit": commit}})
             }
             "set_settings" => {
+                // How the person's history is kept is theirs to set (audit 8).
+                if !spec.is_person() {
+                    bail!(
+                        "settings decide how the person's history is kept: changing them is theirs, with `specpnt settings set` in a terminal"
+                    );
+                }
                 let mut settings = spec.home.settings()?;
                 if let Some(on) = flag(args, "auto_commit") {
                     settings.auto_commit = on;
@@ -1278,8 +1284,9 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.changes, vec!["note on D-007"]);
         let decisions = std::fs::read_to_string(project.join("spec/decisions.md")).unwrap();
+        // Not the person's: the note says whose it is (audit 8).
         assert!(
-            decisions.contains("**Note, 2026-12-11:** Scope narrowed."),
+            decisions.contains(&format!("**Note, 2026-12-11, by {}:** Scope narrowed.", spec.actor)),
             "{decisions}"
         );
         std::fs::remove_dir_all(project).ok();
@@ -1342,6 +1349,7 @@ mod tests {
         assert!(run(&mut spec, "apply", &json!({"operations": [{"op": "sync"}]})).is_err());
         assert_eq!(run(&mut spec, "check", &json!({})).unwrap()["errors"], json!(0));
         assert_eq!(run(&mut spec, "status", &json!({})).unwrap()["project"]["name"], "demo");
+        spec.actor = "cli:terminal".into();
         let off = run(&mut spec, "set_settings", &json!({"auto_commit": false})).unwrap();
         assert_eq!(off["result"]["auto_commit"], false);
         assert!(run(&mut spec, "set_settings", &json!({"auto_commit": "maybe"})).is_err());
@@ -1424,6 +1432,24 @@ mod tests {
             let shape: String = time.chars().map(|c| if c.is_ascii_digit() { 'N' } else { c }).collect();
             assert_eq!(shape, "NNNN-NN-NNTNN:NN:NNZ", "{time}");
         }
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Audit 8 (7): how the person's history is kept is theirs to set.
+    #[test]
+    fn only_the_person_changes_the_settings() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        for actor in ["mcp:test", "cli:script"] {
+            spec.actor = actor.into();
+            spec.write_power = true;
+            let error = run(&mut spec, "set_settings", &json!({"auto_commit": false})).unwrap_err();
+            assert!(format!("{error:#}").contains("theirs"), "{actor}: {error:#}");
+            assert!(spec.home.settings().unwrap().auto_commit, "{actor}");
+        }
+        spec.actor = "cli:terminal".into();
+        run(&mut spec, "set_settings", &json!({"auto_commit": false})).unwrap();
+        assert!(!spec.home.settings().unwrap().auto_commit);
         std::fs::remove_dir_all(project).ok();
     }
 

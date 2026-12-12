@@ -358,27 +358,49 @@ fn the_server_names_no_folder_by_its_absolute_path() {
         found.sort();
         found
     };
-    let before = files(&spec);
-    let out = replies(serve(
-        &here.0,
-        &["--spec", spec.to_str().unwrap()],
-        &[],
-        &[hello.clone(), call("status"), call("list_requirements")],
-    ));
-    // The instructions hold line breaks of their own: the two calls answer last.
-    let lines: Vec<&str> = out.lines().collect();
-    let (status, other) = (lines[lines.len() - 2], lines[lines.len() - 1]);
-    assert!(
-        out.contains("No spec is open") && out.contains("conflict markers"),
-        "{out}"
-    );
-    assert!(
-        status.contains("conflict markers") && status.ends_with("false"),
-        "{out}"
-    );
-    assert!(other.contains("conflict markers") && other.ends_with("true"), "{out}");
-    assert!(files(&spec) == before, "the spec was written");
-    assert!(!absolute(&out), "{out}");
+    // As a fresh clone holds it: the database is not committed.
+    let without_database = || {
+        for entry in fs::read_dir(spec.join(".specpnt")).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("specpnt.sqlite3")
+            {
+                fs::remove_file(path).unwrap();
+            }
+        }
+    };
+    let broken_start = |what: &str| {
+        without_database();
+        let before = files(&spec);
+        let out = replies(serve(
+            &here.0,
+            &["--spec", spec.to_str().unwrap(), "--allow-write"],
+            &[],
+            &[hello.clone(), call("status"), call("list_requirements")],
+        ));
+        // The instructions hold line breaks of their own: the two calls answer last.
+        let lines: Vec<&str> = out.lines().collect();
+        let (status, other) = (lines[lines.len() - 2], lines[lines.len() - 1]);
+        assert!(out.contains("No spec is open") && out.contains(what), "{out}");
+        assert!(status.contains(what) && status.ends_with("false"), "{out}");
+        assert!(other.contains(what) && other.ends_with("true"), "{out}");
+        assert!(files(&spec) == before, "the spec was written: {what}");
+        assert!(!absolute(&out), "{out}");
+    };
+    broken_start("conflict markers");
+    // The journal mended, the settings broken.
+    let mended: String = fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("<<<<<<<"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&journal, mended).unwrap();
+    fs::write(&settings, "{ not json").unwrap();
+    broken_start("settings.json");
 }
 
 /// SAFE-007: the viewer records its changes as the person's, so `specpnt`

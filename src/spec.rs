@@ -301,6 +301,13 @@ impl Spec {
         if !home.exists() {
             bail!("{} is not a spec: run `specpnt init`", home.dir.display());
         }
+        // What cannot be read is refused before anything is written
+        // (audit 8): the settings, and a journal the database is to be
+        // built from, so a fresh clone gets no database from a bad one.
+        home.settings()?;
+        if !home.db_path().exists() {
+            journal::read(&home.journal_path())?;
+        }
         let store = Store::open(&home.db_path())?;
         let mut spec = Spec {
             home,
@@ -511,6 +518,9 @@ impl Spec {
     /// Run `f` as one change: all of it lands, or none of it. `message`
     /// says why, and becomes the commit message.
     pub fn change<T>(&mut self, message: &str, f: impl FnOnce(&mut Spec) -> Result<T>) -> Result<(T, Outcome)> {
+        // Read first: a broken settings file stops the change before
+        // anything is written, not after (audit 8).
+        let settings = self.home.settings()?;
         self.batch = format!("{}-{}", time::now_ms(), random_tag());
         self.message = message.trim().to_string();
         self.changes.clear();
@@ -536,15 +546,15 @@ impl Spec {
             ..Outcome::default()
         };
         if !revisions.is_empty() {
-            self.publish(&mut outcome)?;
+            self.publish(&mut outcome, settings.auto_commit)?;
         }
         Ok((value, outcome))
     }
 
     /// Write the files and, when set to, commit them.
-    fn publish(&self, outcome: &mut Outcome) -> Result<()> {
+    fn publish(&self, outcome: &mut Outcome, auto_commit: bool) -> Result<()> {
         outcome.files = self.render(false, false)?;
-        if self.home.is_git() && self.home.settings()?.auto_commit {
+        if self.home.is_git() && auto_commit {
             let message = commit_message(&self.message, &outcome.changes);
             match self.commit_owned(&message) {
                 Ok(commit) => outcome.commit = commit,
@@ -658,7 +668,7 @@ impl Spec {
         Ok(found)
     }
 
-    fn record(&mut self, kind: &str, key: &str, after: Option<Value>, description: String) -> Result<()> {
+    pub(crate) fn record(&mut self, kind: &str, key: &str, after: Option<Value>, description: String) -> Result<()> {
         let message = if self.message.is_empty() {
             description.clone()
         } else {
@@ -690,13 +700,54 @@ impl Spec {
     /// ever accepted, built or superseded are the person's, until the
     /// person marks such revisions as agent work (`specpnt author set`).
     fn keep_persons_work(&self, kind: &str, key: &str) -> Result<()> {
-        if self.guarded() && (self.persons_item(kind, key)? || self.persons_status(kind, key)?) {
+        if self.guarded()
+            && (self.persons_item(kind, key)? || self.persons_status(kind, key)? || self.persons_answer(kind, key)?)
+        {
             bail!(
                 "{key} was written by the person, not an agent: an agent does not replace their work under any \
                  power. Ask them to change it, or add a note or a proposed item instead"
             );
         }
         Ok(())
+    }
+
+    /// Whether a decision is the answer the person gave a question: from
+    /// then on it is theirs, whoever wrote it (audit 8).
+    fn persons_answer(&self, kind: &str, key: &str) -> Result<bool> {
+        if kind != DECISION {
+            return Ok(false);
+        }
+        for q in self.snapshot()?.decisions.iter().filter(|q| q.answered_by == key) {
+            if self.persons_status(DECISION, &q.id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// What names `key`: a question it answers, a decision it supersedes
+    /// or links to, a requirement linking to it.
+    fn referenced_by(&self, key: &str) -> Result<Vec<String>> {
+        let snapshot = self.snapshot()?;
+        let mut by: Vec<String> = snapshot
+            .decisions
+            .iter()
+            .filter(|d| d.id != key)
+            .filter(|d| {
+                d.answered_by == key || d.supersedes.iter().any(|s| s == key) || d.links.iter().any(|l| l.to == key)
+            })
+            .map(|d| d.id.clone())
+            .collect();
+        by.extend(
+            snapshot
+                .decisions
+                .iter()
+                .filter(|d| d.superseded_by == key && d.id != key)
+                .map(|d| d.id.clone()),
+        );
+        by.sort();
+        by.dedup();
+        Ok(by)
     }
 
     /// Whether this actor is held to the person's-work rule: everyone but
@@ -1386,6 +1437,13 @@ impl Spec {
         if !r.milestone.is_empty() && !r.placement.is_empty() {
             bail!("a requirement sits in a milestone or in a placement outside them, not both");
         }
+        // Standing stays accepted, whoever places it (audit 8).
+        if r.status == Status::Built && r.placement == crate::model::STANDING {
+            bail!(
+                "{} is built: a requirement placed always is standing and stays accepted, not built",
+                r.id
+            );
+        }
         // Placing work always takes it out of the open list once accepted:
         // past proposal, that is the person's act (audit 6). On a proposal,
         // accepting it is the decision, and the list shows it as always.
@@ -1634,7 +1692,7 @@ impl Spec {
             // A link added or changed on an accepted decision is held to
             // the rule acceptance is held to (audit 7).
             if links != d.links && d.status == DecisionStatus::Accepted && self.guarded() {
-                self.keep_supersession_for_person(&d.id, &[], &links)?;
+                self.keep_supersession_for_person(&d.id, &[], &changed_links(&d.links, &links))?;
             }
             d.links = links;
         }
@@ -1715,11 +1773,32 @@ impl Spec {
         if text.is_empty() {
             bail!("a note needs text");
         }
+        let given = date.is_some();
         let date = date.unwrap_or_else(time::today);
         if !time::is_date(&date) {
             bail!("`{date}` is not a date: YYYY-MM-DD");
         }
-        d.notes.push(DecisionNote { date, text });
+        // A note on the person's decision is added only with the write
+        // power, dated the day it is written, and shown as its writer's
+        // (audit 8).
+        if self.guarded() && (self.persons_item(DECISION, &d.id)? || self.persons_status(DECISION, &d.id)?) {
+            if !self.write_power {
+                bail!(
+                    "a note on the person's {} needs --allow-write, which the person grants when starting \
+                     `specpnt mcp` and allows for this spec with `specpnt config set`",
+                    d.id
+                );
+            }
+            if given && date != time::today() {
+                bail!("a note on the person's {} is dated today, the day it is written", d.id);
+            }
+        }
+        let actor = if self.guarded() {
+            self.actor.clone()
+        } else {
+            String::new()
+        };
+        d.notes.push(DecisionNote { date, text, actor });
         let key = d.id.clone();
         self.save(DECISION, &key, &d, format!("note on {key}"))?;
         Ok(d)
@@ -1929,7 +2008,40 @@ impl Spec {
         {
             self.owner_only(&format!("a revert that makes {} accepted or said", r.key))?;
         }
+        // A revert of a decision's links is held to the rule an edit is
+        // (audit 8): adding or removing one that touches the person's.
+        if r.kind == DECISION && self.guarded() {
+            let links = |v: &Value| -> Vec<Link> {
+                v.get("links")
+                    .cloned()
+                    .and_then(|l| serde_json::from_value(l).ok())
+                    .unwrap_or_default()
+            };
+            let supersedes = |v: &Value| -> Vec<String> {
+                v.get("supersedes")
+                    .cloned()
+                    .and_then(|l| serde_json::from_value(l).ok())
+                    .unwrap_or_default()
+            };
+            let accepted = |v: &Value| v.get("status").and_then(Value::as_str) == Some("accepted");
+            if accepted(&current) || accepted(&target) {
+                let mut moved: Vec<String> = supersedes(&current);
+                for old in supersedes(&target) {
+                    if !moved.contains(&old) {
+                        moved.push(old);
+                    } else {
+                        moved.retain(|m| *m != old);
+                    }
+                }
+                self.keep_supersession_for_person(&r.key, &moved, &changed_links(&links(&current), &links(&target)))?;
+            }
+        }
         if target.is_null() {
+            // Nothing another item names is taken away (audit 8).
+            let by = self.referenced_by(&r.key)?;
+            if !by.is_empty() {
+                bail!("{} is named by {}, so it stays", r.key, by.join(", "));
+            }
             match r.kind.as_str() {
                 DOCUMENT if BUILT_IN_DOCUMENTS.contains(&r.key.as_str()) => {
                     bail!("`{}` is part of every spec and cannot be removed", r.key)
@@ -1953,6 +2065,13 @@ impl Spec {
         )?;
         Ok(r)
     }
+}
+
+/// The links in one list and not the other: those added and those removed.
+fn changed_links(before: &[Link], after: &[Link]) -> Vec<Link> {
+    let mut changed: Vec<Link> = after.iter().filter(|l| !before.contains(l)).cloned().collect();
+    changed.extend(before.iter().filter(|l| !after.contains(l)).cloned());
+    changed
 }
 
 /// The commit message for a change: the person's reason when they gave
@@ -3017,6 +3136,174 @@ pub mod tests {
         spec.actor = "cli:terminal".into();
         spec.change("", |s| s.set_decision_status(&proposal.id, DecisionStatus::Accepted))
             .unwrap();
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Audit 8 (1): settings broken while specpnt runs stop a write before
+    /// anything of it is written: database, journal or files.
+    #[test]
+    fn a_write_with_broken_settings_writes_nothing() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        spec.change("", |s| s.add_area("SAFE", "safety", "", None)).unwrap();
+        let journal = std::fs::read(spec.home.journal_path()).unwrap();
+        let revisions = spec.history(None, None, 1000).unwrap().len();
+        std::fs::write(spec.home.settings_path(), "{ not json").unwrap();
+        let refused = spec.change("", |s| {
+            s.add_requirement(NewRequirement {
+                area: "SAFE".into(),
+                statement: "One.".into(),
+                ..Default::default()
+            })
+        });
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read(spec.home.journal_path()).unwrap(), journal);
+        assert_eq!(spec.history(None, None, 1000).unwrap().len(), revisions);
+        assert!(
+            !std::fs::read_to_string(spec.home.dir.join("requirements/safe.md"))
+                .unwrap_or_default()
+                .contains("One.")
+        );
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Audit 8: the decision the person's answer points at, links removed
+    /// or reverted, built and always by the person, notes on the person's
+    /// items and the settings that keep the person's history. Every route
+    /// is tried; the test lists those left open.
+    #[test]
+    fn answers_links_notes_and_settings_hold_on_every_route() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let link = |l: &str| Some(vec![Link::parse(l).unwrap()]);
+        let accepted = |title: &str| NewDecision {
+            title: title.into(),
+            status: Some(DecisionStatus::Accepted),
+            ..Default::default()
+        };
+        let question = |title: &str| NewDecision {
+            title: title.into(),
+            question: true,
+            ..Default::default()
+        };
+        spec.actor = "mcp:agent".into();
+        spec.owner_powers = true;
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.add_decision(NewDecision {
+                title: "The agent's proposal".into(),
+                ..Default::default()
+            })?; // D-001
+            s.add_decision(question("The agent's question?"))?; // Q-001
+            s.add_decision(accepted("The agent's, resolving Q-001"))?; // D-002
+            s.update_decision("D-002", None, None, link("resolves:Q-001"), None, true)?;
+            s.add_decision(question("Another of the agent's?"))?; // Q-002
+            s.add_decision(accepted("The agent's, to resolve Q-002"))?; // D-003
+            s.update_decision("D-003", None, None, link("resolves:Q-002"), None, true)?;
+            s.update_decision("D-003", None, None, Some(vec![]), None, true)?;
+            Ok(())
+        })
+        .unwrap();
+        let add_d001 = spec.history(Some(DECISION), Some("D-001"), 100).unwrap().pop().unwrap();
+        let unlink_d003 = spec.history(Some(DECISION), Some("D-003"), 1).unwrap().remove(0);
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| {
+            s.add_decision(question("The person's question?"))?; // Q-003
+            s.answer_question("Q-003", "D-001")?;
+            s.answer_question("Q-001", "D-002")?;
+            s.answer_question("Q-002", "D-002")?;
+            s.add_decision(accepted("The person's"))?; // D-004
+            Ok(())
+        })
+        .unwrap();
+        let mut open = Vec::new();
+        for actor in ["mcp:test", "cli:script"] {
+            spec.actor = actor.into();
+            spec.owner_powers = true;
+            spec.write_power = true;
+            let mut try_route = |spec: &mut Spec, what: &str, f: &dyn Fn(&mut Spec) -> Result<()>| {
+                if spec.change("", |s| f(s)).is_ok() {
+                    open.push(format!("{actor}: {what}"));
+                }
+            };
+            // 2: the decision the person's answer points at is theirs.
+            try_route(&mut spec, "reword the answer the person chose", &|s| {
+                s.update_decision("D-001", Some("Hollowed".into()), None, None, None, true)
+                    .map(drop)
+            });
+            try_route(&mut spec, "revert the add of the answer the person chose", &|s| {
+                s.revert(&add_d001.id).map(drop)
+            });
+            // 3: a link to the person's answered question, removed or reverted back.
+            try_route(&mut spec, "remove a link to the person's answered question", &|s| {
+                s.update_decision("D-002", None, None, Some(vec![]), None, true)
+                    .map(drop)
+            });
+            try_route(
+                &mut spec,
+                "revert a link back onto the person's answered question",
+                &|s| s.revert(&unlink_d003.id).map(drop),
+            );
+            // 10: an answered question reopened.
+            try_route(&mut spec, "reopen the person's answered question", &|s| {
+                s.set_decision_status("Q-003", DecisionStatus::Open).map(drop)
+            });
+            // 6: a note on the person's decision needs write and is dated today.
+            spec.write_power = false;
+            try_route(&mut spec, "note on the person's decision without write", &|s| {
+                s.add_decision_note("D-004", "Seen.", None).map(drop)
+            });
+            spec.write_power = true;
+            try_route(&mut spec, "backdated note on the person's decision", &|s| {
+                s.add_decision_note("D-004", "Seen.", Some("2020-01-01".into()))
+                    .map(drop)
+            });
+        }
+        // 10: the same link removal, sent in an apply over MCP.
+        spec.actor = "mcp:test".into();
+        let applied = crate::tools::run(
+            &mut spec,
+            "apply",
+            &serde_json::json!({"operations": [{"op": "edit_decision", "id": "D-002", "links": [], "force": true}]}),
+        );
+        if applied.is_ok() {
+            open.push("mcp:test: remove the link in an apply".into());
+        }
+        // 6: a note is recorded with its actor.
+        spec.actor = "mcp:test".into();
+        let (noted, _) = spec
+            .change("", |s| s.add_decision_note("D-004", "Seen.", None))
+            .unwrap();
+        if noted.notes.last().map(|n| n.actor.as_str()) != Some("mcp:test") {
+            open.push("a note is not recorded with its actor".into());
+        }
+        let shown = std::fs::read_to_string(spec.home.dir.join("decisions.md")).unwrap();
+        if !shown.contains(&format!("**Note, {}, by mcp:test:** Seen.", time::today())) {
+            open.push("a note is not shown as its writer's".into());
+        }
+        // 5: built and always, refused to the person as well.
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| {
+            s.add_requirement(NewRequirement {
+                area: "SAFE".into(),
+                statement: "Built.".into(),
+                status: Some(Status::Built),
+                note: "Seen.".into(),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        let always = RequirementEdit {
+            placement: Some("always".into()),
+            ..Default::default()
+        };
+        if spec
+            .change("", |s| s.update_requirement("SAFE-001", always, None))
+            .is_ok()
+        {
+            open.push("the person places a built requirement always".into());
+        }
+        assert!(open.is_empty(), "open routes:\n{}", open.join("\n"));
         std::fs::remove_dir_all(project).ok();
     }
 

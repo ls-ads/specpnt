@@ -20,8 +20,14 @@ Changes that can refuse, or say, what an earlier build did not:
   - add or change a link on an accepted decision that would amend, partly
     supersede or resolve the person's (SAFE-012);
   - point a question the person answered to another decision (SAFE-012).
-- No one marks a standing requirement built, or adds one as built: it stays
-  accepted (CORE-025).
+  - reword or remove the decision the person's answer points at, add or
+    remove a link that touches the person's decision or question, by edit,
+    apply or revert, or turn auto-commit off (SAFE-010, SAFE-012);
+  - add a note to the person's decision without the write power, or date
+    it other than today; such a note shows who wrote it (SAFE-006).
+- A revert never removes an item another one names.
+- No one marks a standing requirement built, adds one as built, or places a
+  built one always: it stays accepted (CORE-025).
 - The viewer starts only with a terminal for both input and output (SAFE-007).
 - Over MCP, no answer names one of the server's own folders by its absolute
   path: the folder is named by its last part. The spec's own text is left as
@@ -29,6 +35,9 @@ Changes that can refuse, or say, what an earlier build did not:
 - `req add` takes `--no-said` (CORE-016); the viewer's `?` help lists every
   bound key (VIEW-003); an agent without the content power sees the
   `standing` count (CORE-025).
+- A broken settings file is read when a spec is opened and before a change:
+  a change it would stop is refused before anything is written, and a fresh
+  clone with a broken journal gets no database.
 - `specpnt mcp` starts when its spec cannot be opened (a journal with
   conflict markers, a broken settings file), as it does with no spec: every
   tool answers what to do, where before the server stopped (MCP-014).

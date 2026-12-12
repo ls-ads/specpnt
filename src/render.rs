@@ -340,7 +340,13 @@ fn decisions(s: &Snapshot) -> String {
             let _ = write!(text, "\n{}\n", d.body);
         }
         for note in &d.notes {
-            let _ = write!(text, "\n**Note, {}:** {}\n", note.date, note.text);
+            // A note from anyone but the person says whose it is (audit 8).
+            let by = if note.actor.is_empty() {
+                String::new()
+            } else {
+                format!(", by {}", note.actor)
+            };
+            let _ = write!(text, "\n**Note, {}{by}:** {}\n", note.date, note.text);
         }
     }
     text.push_str(&closing(s.document(DECISIONS)));

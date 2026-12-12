@@ -159,6 +159,16 @@ fn hide_in(text: &str, folders: &[(String, String)]) -> String {
     text
 }
 
+/// A whole result: its envelope's notes are specpnt's words about what it
+/// did, so filtered too (audit 8); a decision's `notes` deeper in are the
+/// person's text, and left.
+fn hide_in_envelope(value: &mut Value, folders: &[(String, String)]) {
+    if let Some(notes) = value.get_mut("notes") {
+        hide_in_result(notes, folders);
+    }
+    hide_in_result(value, folders);
+}
+
 /// A result's own fields (ids, statuses, files, commits, notes on what was
 /// done) with folders hidden; the spec's text, which is the person's,
 /// left as it is.
@@ -356,7 +366,7 @@ impl Server {
                     Some(spec) => match tools::run(spec, name, &arguments) {
                         // Hidden in the values, before they become text.
                         Ok(mut value) => {
-                            hide_in_result(&mut value, &self.folders);
+                            hide_in_envelope(&mut value, &self.folders);
                             (serde_json::to_string(&value).unwrap_or_default(), false)
                         }
                         Err(error) => (hide_in(&for_agent(&error), &self.folders), true),
@@ -761,6 +771,53 @@ mod tests {
         }
     }
 
+    /// MCP-015, audit 8 (11): the filter knows each folder only as
+    /// specpnt spells it. No answer may carry another spelling of one: a
+    /// `\\?\` or `file://` form, another case, or a short 8.3 name. Every
+    /// tool is called with no arguments and with an unknown id, on a spec
+    /// and with none, and each answer is searched for them.
+    #[test]
+    fn no_answer_carries_another_spelling_of_a_folder() {
+        let project = temp_project();
+        let spelt = project.display().to_string();
+        let canonical = std::fs::canonicalize(&project).unwrap().display().to_string();
+        let mut forms = vec![
+            "\\\\?\\".to_string(),
+            "//?/".to_string(),
+            "file://".to_string(),
+            spelt.to_uppercase(),
+            spelt.to_lowercase(),
+            canonical.clone(),
+        ];
+        forms.retain(|form| *form != spelt);
+        let carries = |text: &str| forms.iter().find(|form| text.contains(form.as_str())).cloned();
+        let spec = new_spec(&project);
+        let missing = crate::home::Home::find(Some(&project.join("nowhere")), &project)
+            .unwrap_err()
+            .to_string();
+        let mut servers = [
+            Server::new(
+                spec,
+                Powers {
+                    content: true,
+                    write: true,
+                    accept: true,
+                    push: false,
+                },
+            ),
+            Server::without_spec(missing, Some(&project.join("nowhere"))),
+        ];
+        for server in servers.iter_mut() {
+            for tool in tools::TOOLS {
+                for arguments in [json!({}), json!({"id": "SAFE-999", "ids": "SAFE-999", "key": "x"})] {
+                    let (text, _) = call(server, tool.name, arguments);
+                    assert_eq!(carries(&text), None, "{}: {text}", tool.name);
+                }
+            }
+        }
+        std::fs::remove_dir_all(project).ok();
+    }
+
     /// MCP-015, audit 7: a folder of the server's is hidden only where it
     /// stands as a whole path; a folder above it, a longer name, and the
     /// spec's own text are left as they are.
@@ -792,8 +849,12 @@ mod tests {
             assert_eq!(hide(kept), kept);
         }
         let mut result = json!({"id": "SAFE-001", "statement": "Kept in /srv/work/proj.",
-                                "files": {"written": ["/srv/work/proj/spec/a.md"]}});
-        hide_in_result(&mut result, &folders);
+                                "files": {"written": ["/srv/work/proj/spec/a.md"]},
+                                "notes": ["could not read /srv/work/proj/spec/x"],
+                                "result": {"notes": [{"text": "See /srv/work/proj."}]}});
+        hide_in_envelope(&mut result, &folders);
+        assert_eq!(result["notes"][0], "could not read proj/spec/x");
+        assert_eq!(result["result"]["notes"][0]["text"], "See /srv/work/proj.");
         assert_eq!(result["statement"], "Kept in /srv/work/proj.");
         assert_eq!(result["files"]["written"][0], "proj/spec/a.md");
     }
