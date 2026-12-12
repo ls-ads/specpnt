@@ -26,16 +26,20 @@ Only the newest release gets security fixes.
   Every other power (content, write, accept, push) needs both the flag at
   launch and your allowance in `allow.ini`, in the per-user folder the
   operating system reports; no environment variable moves it.
-- **Your work stays yours.** Under no power does an agent edit, remove or
-  revert what you wrote, or undo a change you made. A status change or a
-  note by an agent does not make it the author of your text, and a note or
-  reason you wrote is added to, not replaced.
+- **Your work stays yours.** Anything you wrote text of is changed only by
+  you, at a terminal or in the viewer: no agent over MCP, under any power,
+  and no script running the CLI, can give it new text, move it back in
+  status, bring it back from your drop, edit it after superseding it, or
+  undo a change you made. Writing something first (a field, a status, a
+  reason) does not make them its author, and a note or reason you wrote is
+  added to, not replaced.
 - **Without the content power an agent sees no text.** It gets IDs,
   statuses, counts, dates, versions, file paths and check findings. IDs
   include the codes, milestone names and document slugs you chose: they are
   how items are addressed, so they are not treated as content, and a
   telling one is seen. Check findings name only IDs. git's own error
-  messages, which can name the remote, are not passed on.
+  messages, which can name the remote, are not passed on, in an error or
+  in a result's notes.
 - **Nothing is lost.** Every change is a revision, kept in the database and
   in the committed journal, and any of them can be undone.
 - **Paths stay inside the spec.** A document's slug becomes a file name
@@ -43,22 +47,26 @@ Only the newest release gets security fixes.
 
 ## What specpnt cannot tell
 
-specpnt counts a CLI run as yours (`cli:terminal`) when its input is a
-terminal, and as a script (`cli:script`) otherwise. That is a convention,
-not a proof: an agent with a shell can run specpnt under a pseudo-terminal
-and be recorded as you, and an agent with a shell can also run any
-command you can. The guards limit the MCP server.
+The guard on your work holds against an agent confined to the MCP server,
+and against accidents. It does not hold against an agent with a shell. Such
+an agent can run specpnt under a pseudo-terminal and be recorded as you
+(`cli:terminal`), edit the journal, or write `allow.ini`, and it can run
+any command you can. Only the history you have pushed survives that. When
+the guard matters, give an agent the server and not a shell.
+
+specpnt counts a CLI run as yours when its input is a terminal, and as a
+script (`cli:script`) otherwise: a convention, not a proof.
 
 Revisions from before specpnt told these apart are recorded as plain `cli`,
-and the guard counts those on accepted and built items as yours, although
-agents' scripts made many of them. `specpnt author set --from cli --to
-cli:script` counts them as agent work instead, so agents may edit them. It
-is yours to run: it asks for the project's name typed at a terminal, it is
-no MCP tool, and it refuses to run from a script. It rewrites nothing: the
-journal keeps what was recorded, the marking is a revision of its own, and
-it only ever marks revisions as agent work, never as yours. `--plan` lists,
-by ID, what agents could then edit. When they matter, give an
-agent the server and not a shell.
+and the guard counts those on items ever accepted or built as yours,
+although agents' scripts made many of them. `specpnt author set --from cli
+--to cli:script` counts them as agent work instead, so agents may edit them.
+It is yours to run: it asks for the project's name typed at a terminal, it
+is no MCP tool, and it refuses to run from a script. It rewrites nothing:
+the journal keeps what was recorded, the marking is a revision of its own,
+and it only ever marks revisions as agent work, never as yours. `--plan`
+lists, by ID, what agents could then edit. A marking in the journal that
+was not recorded at a terminal is ignored, and `specpnt check` reports it.
 
 On Windows the per-user folder is read through `reg.exe`, whose output is in
 the console's code page. A folder path with characters other than ASCII is

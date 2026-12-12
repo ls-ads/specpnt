@@ -37,6 +37,19 @@ impl std::fmt::Display for Failed {
 
 impl std::error::Error for Failed {}
 
+/// An error as an agent may see it: git's own words are left out, since
+/// they can carry the remote's address or the spec's folder (convention 5.2).
+pub fn for_agent(error: &anyhow::Error) -> String {
+    match error.chain().find_map(|e| e.downcast_ref::<Failed>()) {
+        Some(failed) => format!(
+            "git could not {}. Its message is not passed on, as it can name the remote; the person sees it by \
+             running `specpnt sync` (with `--push` if pushing) at a terminal",
+            failed.what
+        ),
+        None => format!("{error:#}"),
+    }
+}
+
 fn run(mut command: Command, what: &str) -> Result<Output> {
     let output = command
         .output()

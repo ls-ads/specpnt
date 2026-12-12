@@ -259,17 +259,9 @@ fn failure_with(id: Value, code: i64, message: &str, data: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": data}})
 }
 
-/// An error as an agent may see it: git's own words are left out, since
-/// they can carry the remote's address or the spec's folder (convention 5.2).
+/// An error as an agent may see it (see `git::for_agent`).
 fn for_agent(error: &anyhow::Error) -> String {
-    match error.chain().find_map(|e| e.downcast_ref::<crate::git::Failed>()) {
-        Some(failed) => format!(
-            "git could not {}. Its message is not passed on, as it can name the remote; the person sees it by \
-             running `specpnt sync` (with `--push` if pushing) at a terminal",
-            failed.what
-        ),
-        None => format!("{error:#}"),
-    }
+    crate::git::for_agent(error)
 }
 
 #[cfg(test)]

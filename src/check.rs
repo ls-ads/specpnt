@@ -199,6 +199,15 @@ pub fn check(spec: &Spec) -> Result<Vec<Finding>> {
             ),
         ));
     }
+    for key in spec.forged_markings()? {
+        found.push(finding(
+            "error",
+            &key,
+            "marks revisions as agent work but was not made by the person at a terminal, so it is ignored: \
+             revert it"
+                .to_string(),
+        ));
+    }
     let mut created: HashMap<(&str, &str), usize> = HashMap::new();
     for line in &lines {
         if line.op == "create" {

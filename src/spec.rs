@@ -199,7 +199,15 @@ fn check_author_change(from: &str, to: &str) -> Result<()> {
 /// but its status, the build note, the drop reason and date, the answer
 /// link and appended notes.
 fn text_of(value: &Value) -> Value {
-    const NOT_TEXT: &[&str] = &["status", "note", "reason", "dropped", "notes", "answered_by"];
+    const NOT_TEXT: &[&str] = &[
+        "status",
+        "note",
+        "reason",
+        "dropped",
+        "notes",
+        "answered_by",
+        "superseded_by",
+    ];
     match value {
         Value::Object(map) => Value::Object(
             map.iter()
@@ -530,9 +538,16 @@ impl Spec {
             let message = commit_message(&self.message, &outcome.changes);
             match self.commit_owned(&message) {
                 Ok(commit) => outcome.commit = commit,
-                Err(error) => outcome
-                    .notes
-                    .push(format!("the change is saved but was not committed: {error:#}")),
+                // git's own words can name the remote or the folder: an
+                // agent is told only what failed (convention 5.2).
+                Err(error) => outcome.notes.push(format!(
+                    "the change is saved but was not committed: {}",
+                    if self.actor.starts_with("mcp") {
+                        git::for_agent(&error)
+                    } else {
+                        format!("{error:#}")
+                    }
+                )),
             }
         }
         for path in &outcome.files.kept_edited {
@@ -651,22 +666,21 @@ impl Spec {
     }
 
     /// Under no power does an agent's work replace what the person wrote
-    /// (convention 9). What matters is who wrote the text, not who last
-    /// touched the item: a status change or a note does not make an agent
-    /// the author, or an agent could change a status first and then edit.
+    /// (convention 9). One rule, for every write: an item the person ever
+    /// wrote text of is not given new text, moved back in status, brought
+    /// back from their drop, or edited after a supersession by anyone but
+    /// the person. Asking only who wrote last would let an agent write
+    /// something first (a field, a status, a reason) and then replace.
     ///
     /// The person is the viewer (`tui`, which only runs on a terminal) and
-    /// the CLI at a terminal (`cli:terminal`). A plain `cli` is from before
-    /// specpnt told the two apart, when agents also ran the CLI, so it is
-    /// not known to be the person's: of those, only accepted, built and
-    /// superseded items are guarded, and nothing is rewritten.
+    /// the CLI at a terminal (`cli:terminal`). Everyone else is held to the
+    /// rule: an agent over MCP, and the CLI run by a script. A plain `cli`
+    /// is from before specpnt told the two apart, when agents also ran the
+    /// CLI, so it is not known to be the person's: of those, only items
+    /// ever accepted, built or superseded are the person's, until the
+    /// person marks such revisions as agent work (`specpnt author set`).
     fn keep_persons_work(&self, kind: &str, key: &str) -> Result<()> {
-        if !self.actor.starts_with("mcp") {
-            return Ok(());
-        }
-        if let Some(author) = self.author_of(kind, key, None)?
-            && self.is_persons(&author, kind, key)?
-        {
+        if self.guarded() && self.persons_item(kind, key)? {
             bail!(
                 "{key} was written by the person, not an agent: an agent does not replace their work under any \
                  power. Ask them to change it, or add a note or a proposed item instead"
@@ -675,9 +689,25 @@ impl Spec {
         Ok(())
     }
 
+    /// Whether this actor is held to the person's-work rule: all but the
+    /// person, and the plain `cli` no new revision records.
+    fn guarded(&self) -> bool {
+        !matches!(self.actor.as_str(), "tui" | "cli:terminal" | "cli")
+    }
+
+    /// Whether the person ever wrote any of the item's text.
+    fn persons_item(&self, kind: &str, key: &str) -> Result<bool> {
+        for r in self.store.revisions(Some(kind), Some(key), u32::MAX)? {
+            if text_of(&r.before) != text_of(&r.after) && self.is_persons(&r, kind, key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The latest revision that changed an item's text, or, given a field,
     /// that field. Status, the build note, the drop reason and date, the
-    /// answer link and appended notes are not the item's text.
+    /// answer and supersession links and appended notes are not the text.
     fn author_of(&self, kind: &str, key: &str, field: Option<&str>) -> Result<Option<Revision>> {
         let text = |value: &Value| match field {
             Some(field) => value.get(field).cloned().unwrap_or(Value::Null),
@@ -690,18 +720,30 @@ impl Spec {
             .find(|r| text(&r.before) != text(&r.after)))
     }
 
+    /// Whether a revision counts as the person's. For a plain `cli` one,
+    /// that turns on whether the item was ever agreed, not on its status
+    /// now, which an agent could move back.
     fn is_persons(&self, revision: &Revision, kind: &str, key: &str) -> Result<bool> {
         Ok(match self.actor_of(revision)?.as_str() {
             "tui" | "cli:terminal" => true,
-            "cli" => {
-                let status = self.store.get(kind, key)?.and_then(|(v, _)| v.get("status").cloned());
+            "cli" => self.store.revisions(Some(kind), Some(key), u32::MAX)?.iter().any(|r| {
                 matches!(
-                    status.as_ref().and_then(Value::as_str),
+                    r.after.get("status").and_then(Value::as_str),
                     Some("accepted" | "built" | "superseded")
                 )
-            }
+            }),
             _ => false,
         })
+    }
+
+    /// Whether the person ever wrote this field of the item.
+    fn person_wrote(&self, kind: &str, key: &str, field: &str) -> Result<bool> {
+        for r in self.store.revisions(Some(kind), Some(key), u32::MAX)? {
+            if r.before.get(field) != r.after.get(field) && self.is_persons(&r, kind, key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Who a revision is counted as: its recorded actor, unless the person
@@ -709,7 +751,13 @@ impl Spec {
     /// The journal keeps what was recorded; the marking is a revision of
     /// its own, so nothing is rewritten.
     fn actor_of(&self, revision: &Revision) -> Result<String> {
-        for (marking, _) in self.store.all(ATTRIBUTION)? {
+        // Only a marking the person made at a terminal counts: one in the
+        // journal under any other actor was not made by `specpnt author
+        // set`, and `check` reports it.
+        for (_, marking, persons) in self.markings()? {
+            if !persons {
+                continue;
+            }
             let from = marking.get("from").and_then(Value::as_str);
             let before = marking.get("before_ms").and_then(Value::as_i64).unwrap_or(i64::MIN);
             if from == Some(revision.actor.as_str())
@@ -720,6 +768,33 @@ impl Spec {
             }
         }
         Ok(revision.actor.clone())
+    }
+
+    /// Each marking that stands, by key, and whether every revision of it
+    /// was recorded by the person at a terminal.
+    fn markings(&self) -> Result<Vec<(String, Value, bool)>> {
+        let mut by_key: std::collections::BTreeMap<String, bool> = Default::default();
+        for r in self.store.revisions(Some(ATTRIBUTION), None, u32::MAX)? {
+            *by_key.entry(r.key.clone()).or_insert(true) &= r.actor == "cli:terminal";
+        }
+        let mut markings = Vec::new();
+        for (key, persons) in by_key {
+            if let Some((value, _)) = self.store.get(ATTRIBUTION, &key)? {
+                markings.push((key, value, persons));
+            }
+        }
+        Ok(markings)
+    }
+
+    /// Markings of revisions as agent work that the person did not record
+    /// at a terminal, which the guard ignores.
+    pub fn forged_markings(&self) -> Result<Vec<String>> {
+        Ok(self
+            .markings()?
+            .into_iter()
+            .filter(|(_, _, persons)| !persons)
+            .map(|(key, _, _)| key)
+            .collect())
     }
 
     /// The items whose text the guard counts as the person's now, but
@@ -772,7 +847,11 @@ impl Spec {
                 time::stamp(before_ms)
             );
         }
-        let key = format!("A-{:03}", self.store.all(ATTRIBUTION)?.len() + 1);
+        let taken = self.store.revisions(Some(ATTRIBUTION), None, u32::MAX)?;
+        let key = (1..)
+            .map(|n| format!("A-{n:03}"))
+            .find(|k| !taken.iter().any(|r| &r.key == k))
+            .unwrap_or_default();
         let marking = json!({"from": from, "to": to, "before_ms": before_ms,
                              "before": time::rfc3339(before_ms), "revisions": count});
         self.record(
@@ -794,15 +873,7 @@ impl Spec {
     /// latest: otherwise an agent's first addition would make it the
     /// field's latest writer, and its next could replace the person's part.
     fn add_to_persons(&self, kind: &str, key: &str, field: &str, current: &str, new: &str) -> Result<String> {
-        let mut persons = false;
-        if self.actor.starts_with("mcp") {
-            for r in self.store.revisions(Some(kind), Some(key), u32::MAX)? {
-                if r.before.get(field) != r.after.get(field) && self.is_persons(&r, kind, key)? {
-                    persons = true;
-                    break;
-                }
-            }
-        }
+        let persons = self.guarded() && self.person_wrote(kind, key, field)?;
         Ok(if persons && !current.is_empty() && current != new {
             format!("{current}\n{new}")
         } else {
@@ -1204,11 +1275,6 @@ impl Spec {
         if let Some(note) = edit.note {
             r.note = self.add_to_persons(REQUIREMENT, &r.id, "note", &r.note, note.trim())?;
         }
-        // A note is not the item's text: only an edit that changes the text
-        // is held to the person's-work guard (a note alone passes).
-        if text_of(&serde_json::to_value(&before)?) != text_of(&serde_json::to_value(&r)?) {
-            self.keep_persons_work(REQUIREMENT, &r.id)?;
-        }
         if let Some(said) = edit.said {
             if said && !r.said {
                 self.owner_only("marking a requirement as said by the owner")?;
@@ -1229,6 +1295,11 @@ impl Spec {
         }
         if r.words != before.words || r.paraphrased != before.paraphrased {
             self.owner_only("recording the owner's own words")?;
+        }
+        // Held to the guard once every field is applied: a note alone is
+        // not the text and passes; any other field is (audit 3, W1).
+        if text_of(&serde_json::to_value(&before)?) != text_of(&serde_json::to_value(&r)?) {
+            self.keep_persons_work(REQUIREMENT, &r.id)?;
         }
         if !r.milestone.is_empty() && !r.placement.is_empty() {
             bail!("a requirement sits in a milestone or in a placement outside them, not both");
@@ -1277,13 +1348,26 @@ impl Spec {
             Status::Proposed if r.status == Status::Dropped => {}
             _ => {}
         }
-        if status != Status::Dropped && r.status == Status::Dropped && !r.reason.is_empty() {
-            // The reason goes with the drop; an agent does not clear the
-            // person's (convention 9), so it does not undo their drop.
-            if let Some(author) = self.author_of(REQUIREMENT, &r.id, Some("reason"))?
-                && self.actor.starts_with("mcp")
-                && self.is_persons(&author, REQUIREMENT, &r.id)?
-            {
+        // Moving the person's item back (accepted or built to an earlier
+        // status, or out of their drop) undoes their decision (audit 3, W2
+        // and W3). Bringing back anything dropped for a reason they wrote
+        // is theirs too.
+        let backward = matches!(
+            (r.status, status),
+            (Status::Accepted, Status::Proposed)
+                | (Status::Built, Status::Proposed | Status::Accepted)
+                | (Status::Dropped, Status::Proposed | Status::Accepted | Status::Built)
+        );
+        if backward && self.guarded() {
+            if self.persons_item(REQUIREMENT, &r.id)? {
+                bail!(
+                    "{} was written by the person: moving it from {} back to {} is theirs to do",
+                    r.id,
+                    r.status.name(),
+                    status.name()
+                );
+            }
+            if r.status == Status::Dropped && self.person_wrote(REQUIREMENT, &r.id, "reason")? {
                 bail!("{} was dropped by the person: ask them before bringing it back", r.id);
             }
         }
@@ -1468,6 +1552,16 @@ impl Spec {
 
     pub fn set_decision_status(&mut self, id: &str, status: DecisionStatus) -> Result<Decision> {
         let mut d = self.decision(id)?;
+        if d.status != status
+            && status != DecisionStatus::Accepted
+            && self.guarded()
+            && self.persons_item(DECISION, &d.id)?
+        {
+            bail!(
+                "{} was written by the person: changing its status is theirs to do",
+                d.id
+            );
+        }
         match (d.status, status) {
             (from, to) if from == to => return Ok(d),
             (_, DecisionStatus::Superseded) => {
@@ -1610,7 +1704,7 @@ impl Spec {
         let r = self.store.revision(revision)?;
         // Undoing the person's own change, of any field, replaces their
         // work; undoing an agent's change to an item is checked like an edit.
-        if self.actor.starts_with("mcp") && self.is_persons(&r, &r.kind, &r.key)? {
+        if self.guarded() && self.is_persons(&r, &r.kind, &r.key)? {
             bail!(
                 "revision {} is the person's: an agent does not undo their work under any power. Ask them",
                 r.id
@@ -2078,9 +2172,182 @@ pub mod tests {
         spec.actor = "mcp:test".into();
         assert!(reword(&mut spec, "SAFE-001"), "agent work now");
         assert!(!reword(&mut spec, "SAFE-002"), "the person's own stays guarded");
+        // The person's later edit of a freed item is theirs again.
+        spec.actor = "cli:terminal".into();
+        let theirs = RequirementEdit {
+            why: Some("The person's reason.".into()),
+            ..Default::default()
+        };
+        spec.change("", |s| s.update_requirement("SAFE-001", theirs, None))
+            .unwrap();
+        spec.actor = "mcp:test".into();
+        assert!(!reword(&mut spec, "SAFE-001"), "guarded again after the person's edit");
         // An agent cannot undo the marking: it is the person's revision.
         let marking = spec.history(Some(ATTRIBUTION), Some("A-001"), 1).unwrap().remove(0);
         assert!(spec.change("", |s| s.revert(&marking.id)).is_err());
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Audit 3: no route around the guard, for an agent over MCP or a
+    /// script, through fields the guard did not look at, backward status
+    /// moves, an agent's own addition to a reason, or a supersession.
+    #[test]
+    fn no_route_around_the_persons_work() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        spec.actor = "cli:terminal".into();
+        spec.owner_powers = true;
+        let add = |statement: &str| NewRequirement {
+            area: "SAFE".into(),
+            statement: statement.into(),
+            ..Default::default()
+        };
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.add_requirement(add("Proposed by the person."))?;
+            s.add_requirement(add("Dropped by the person."))?;
+            s.add_requirement(add("Accepted by the person."))?;
+            s.set_status("SAFE-002", Status::Dropped, None, Some("Not now.".into()))?;
+            s.set_status("SAFE-003", Status::Accepted, None, None)?;
+            s.add_decision(NewDecision {
+                title: "The person's decision".into(),
+                status: Some(DecisionStatus::Accepted),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        let edit = |spec: &mut Spec, id: &str, edit: RequirementEdit| {
+            spec.change("", |s| s.update_requirement(id, edit, None)).is_ok()
+        };
+        for actor in ["mcp:test", "cli:script"] {
+            spec.actor = actor.into();
+            spec.owner_powers = false;
+            // W1: a field the guard ran before is still the text.
+            let detail = RequirementEdit {
+                detail: Some("Mine now.".into()),
+                ..Default::default()
+            };
+            assert!(!edit(&mut spec, "SAFE-001", detail), "{actor}: detail");
+            let unsaid = RequirementEdit {
+                said: Some(false),
+                why: Some("Mine now.".into()),
+                ..Default::default()
+            };
+            assert!(!edit(&mut spec, "SAFE-003", unsaid), "{actor}: why");
+            // W2: moving the person's item back does not free it.
+            assert!(
+                spec.change("", |s| s.set_status("SAFE-003", Status::Proposed, None, None))
+                    .is_err(),
+                "{actor}: accepted back to proposed"
+            );
+            // W3: adding to the person's reason does not free their drop.
+            spec.change("", |s| {
+                s.set_status("SAFE-002", Status::Dropped, None, Some("Agreed.".into()))
+            })
+            .unwrap();
+            assert!(
+                spec.change("", |s| s.set_status("SAFE-002", Status::Proposed, None, None))
+                    .is_err(),
+                "{actor}: undrop"
+            );
+            // W4: superseding the person's decision does not free it.
+            spec.owner_powers = true;
+            let supersedes = if actor == "mcp:test" {
+                vec!["D-001".into()]
+            } else {
+                Vec::new()
+            };
+            let (new, _) = spec
+                .change("", |s| {
+                    s.add_decision(NewDecision {
+                        title: format!("Instead, by {actor}"),
+                        status: Some(DecisionStatus::Accepted),
+                        supersedes,
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+            assert!(
+                spec.change("", |s| s.update_decision(
+                    "D-001",
+                    Some("Rewritten.".into()),
+                    None,
+                    None,
+                    None,
+                    true
+                ))
+                .is_err(),
+                "{actor}: edit after supersession"
+            );
+            // Its own decision is its own to correct.
+            spec.change("", |s| {
+                s.update_decision(&new.id, Some("Corrected.".into()), None, None, None, true)
+            })
+            .unwrap();
+        }
+        // A marking an agent forged into the store is not honoured, and
+        // check reports it.
+        spec.actor = "mcp:test".into();
+        spec.change("", |s| {
+            s.store.put(
+                "mcp:test",
+                ATTRIBUTION,
+                "A-009",
+                Some(json!({"from": "cli:terminal", "to": "cli:script", "before_ms": i64::MAX})),
+                "forged",
+                "",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(spec.forged_markings().unwrap(), ["A-009"]);
+        spec.actor = "mcp:test".into();
+        let detail = RequirementEdit {
+            detail: Some("Mine now.".into()),
+            ..Default::default()
+        };
+        assert!(!edit(&mut spec, "SAFE-001", detail), "forged marking");
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Audit 3 (6): git's own words never reach an agent in a result's notes.
+    #[test]
+    fn a_failed_commit_tells_an_agent_no_git_output() {
+        let project = temp_project();
+        let dir = project.join("spec");
+        fs::create_dir_all(&dir).unwrap();
+        git::init(&dir).unwrap();
+        let config = |key: &str, value: &str| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["config", key, value])
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        };
+        config("user.name", "Test");
+        config("user.email", "test@example.test");
+        let (mut spec, _) = Spec::init(
+            &project,
+            InitOptions {
+                name: Some("demo".into()),
+                owner: None,
+                folder: "spec".into(),
+                git: true,
+                remote: None,
+                create_remote: None,
+            },
+        )
+        .unwrap();
+        // Now every commit fails: signing is required, the signer missing.
+        config("commit.gpgsign", "true");
+        config("gpg.program", "specpnt-no-such-signer");
+        spec.actor = "mcp:test".into();
+        let (_, outcome) = spec.change("", |s| s.add_area("SAFE", "safety", "", None)).unwrap();
+        let notes = outcome.notes.join(" ");
+        assert!(notes.contains("not committed"), "{notes}");
+        assert!(!notes.contains("no-such-signer"), "{notes}");
         std::fs::remove_dir_all(project).ok();
     }
 
