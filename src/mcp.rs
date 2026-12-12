@@ -766,15 +766,22 @@ mod tests {
     /// spec's own text are left as they are.
     #[test]
     fn only_the_servers_own_folders_are_hidden_and_only_as_whole_paths() {
-        let folders = folders_to_hide(&[PathBuf::from("/srv/work/proj"), PathBuf::from(r"C:\Users\a\proj")]);
+        // A Windows path is one folder only on Windows.
+        let mut ours = vec![PathBuf::from("/srv/work/proj")];
+        if cfg!(windows) {
+            ours.push(PathBuf::from(r"C:\Users\a\proj"));
+        }
+        let folders = folders_to_hide(&ours);
         let hide = |text: &str| hide_in(text, &folders);
         assert_eq!(
             hide("no spec here or above /srv/work/proj."),
             "no spec here or above proj."
         );
         assert_eq!(hide("in /srv/work/proj/spec/x.md"), "in proj/spec/x.md");
-        assert_eq!(hide(r"in C:\Users\a\proj\spec: run"), r"in proj\spec: run");
-        assert_eq!(hide("C:/Users/a/proj"), "proj");
+        if cfg!(windows) {
+            assert_eq!(hide(r"in C:\Users\a\proj\spec: run"), r"in proj\spec: run");
+            assert_eq!(hide("C:/Users/a/proj"), "proj");
+        }
         for kept in [
             "/srv/work/project",
             "/srv/work",
