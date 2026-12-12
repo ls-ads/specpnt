@@ -338,6 +338,28 @@ fn the_server_names_no_folder_by_its_absolute_path() {
     drop(ask);
     child.wait().unwrap();
     assert!(text.contains("conflict markers") && !absolute(&text), "{text}");
+
+    // Broken before the start, the server still starts (A17): status
+    // answers what to do, every other tool fails with it, no folder named.
+    let out = replies(serve(
+        &here.0,
+        &["--spec", spec.to_str().unwrap()],
+        &[],
+        &[hello.clone(), call("status"), call("list_requirements")],
+    ));
+    // The instructions hold line breaks of their own: the two calls answer last.
+    let lines: Vec<&str> = out.lines().collect();
+    let (status, other) = (lines[lines.len() - 2], lines[lines.len() - 1]);
+    assert!(
+        out.contains("No spec is open") && out.contains("conflict markers"),
+        "{out}"
+    );
+    assert!(
+        status.contains("conflict markers") && status.ends_with("false"),
+        "{out}"
+    );
+    assert!(other.contains("conflict markers") && other.ends_with("true"), "{out}");
+    assert!(!absolute(&out), "{out}");
 }
 
 /// SAFE-007: the viewer records its changes as the person's, so `specpnt`

@@ -193,9 +193,9 @@ impl Server {
         }
     }
 
-    /// A server for a folder with no spec: it lists every tool, and each
-    /// answers `missing` (convention A17).
-    /// `asked` is the folder named by --spec or SPECPNT_SPEC, if any.
+    /// A server for a folder with no spec, or a spec that cannot be
+    /// opened: it lists every tool, and each answers `missing` (convention
+    /// A17). `asked` is the spec's folder, found or named, if any.
     pub fn without_spec(missing: String, asked: Option<&std::path::Path>) -> Server {
         let folders = folders_to_hide(&near(asked));
         Server {

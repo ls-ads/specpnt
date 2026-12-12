@@ -29,6 +29,9 @@ Changes that can refuse, or say, what an earlier build did not:
 - `req add` takes `--no-said` (CORE-016); the viewer's `?` help lists every
   bound key (VIEW-003); an agent without the content power sees the
   `standing` count (CORE-025).
+- `specpnt mcp` starts when its spec cannot be opened (a journal with
+  conflict markers, a broken settings file), as it does with no spec: every
+  tool answers what to do, where before the server stopped (MCP-014).
 - A plain `specpnt init` ends with one line saying how to add git; under
   `--json` that line goes to stderr (GIT-001).
 - A release is built only once every action in the workflows is pinned to a

@@ -1200,19 +1200,26 @@ fn run(args: Args) -> Result<ExitCode> {
             // With no spec found, start anyway and let every tool say to
             // run `specpnt init` (convention A17): no powers apply, and
             // nothing is written.
-            let home = match Home::find(args.spec.as_deref(), &std::env::current_dir()?) {
-                Ok(home) => home,
+            // So is a spec that cannot be opened, such as a journal a merge
+            // left with conflict markers: the server starts, and every tool
+            // answers what the person does about it.
+            // The folder the answer may name: the spec found, else the one asked for.
+            let mut folder = args
+                .spec
+                .clone()
+                .or_else(|| std::env::var_os("SPECPNT_SPEC").map(PathBuf::from));
+            let opened = Home::find(args.spec.as_deref(), &std::env::current_dir()?).and_then(|home| {
+                folder = Some(home.dir.clone());
+                Spec::open(home, "mcp")
+            });
+            let spec = match opened {
+                Ok(spec) => spec,
                 Err(error) => {
-                    let asked = args
-                        .spec
-                        .clone()
-                        .or_else(|| std::env::var_os("SPECPNT_SPEC").map(PathBuf::from));
-                    let mut server = mcp::Server::without_spec(error.to_string(), asked.as_deref());
+                    let mut server = mcp::Server::without_spec(format!("{error:#}"), folder.as_deref());
                     server.serve(io::stdin().lock(), io::stdout().lock())?;
                     return Ok(ExitCode::SUCCESS);
                 }
             };
-            let spec = Spec::open(home, "mcp")?;
             // Co-grant (convention 8.3): a power is honoured only when the
             // person also allowed it for this spec, outside the project.
             // Otherwise refuse to start rather than drop it (8.5).
