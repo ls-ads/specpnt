@@ -33,6 +33,12 @@ Only the newest release gets security fixes.
   undo a change you made. Writing something first (a field, a status, a
   reason) does not make them its author, and a note or reason you wrote is
   added to, not replaced.
+- **Your decisions stand.** What you accepted, built, dropped, superseded
+  or answered stays so until you change it, whoever wrote the item: others
+  may build what you accepted, and propose; they do not reword it, move it,
+  drop it, answer your questions for you, accept a decision that supersedes
+  yours, bring back a document you deleted, or rename an area or milestone
+  that holds your requirements.
 - **Without the content power an agent sees no text.** It gets IDs,
   statuses, counts, dates, versions, file paths and check findings. IDs
   include the codes, milestone names and document slugs you chose: they are

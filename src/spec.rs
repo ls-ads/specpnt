@@ -680,7 +680,7 @@ impl Spec {
     /// ever accepted, built or superseded are the person's, until the
     /// person marks such revisions as agent work (`specpnt author set`).
     fn keep_persons_work(&self, kind: &str, key: &str) -> Result<()> {
-        if self.guarded() && self.persons_item(kind, key)? {
+        if self.guarded() && (self.persons_item(kind, key)? || self.persons_status(kind, key)?) {
             bail!(
                 "{key} was written by the person, not an agent: an agent does not replace their work under any \
                  power. Ask them to change it, or add a note or a proposed item instead"
@@ -689,10 +689,49 @@ impl Spec {
         Ok(())
     }
 
-    /// Whether this actor is held to the person's-work rule: all but the
-    /// person, and the plain `cli` no new revision records.
+    /// Whether this actor is held to the person's-work rule: everyone but
+    /// the person (audit 4: the plain `cli` no revision records any more is
+    /// held too, so it cannot become a way through).
     fn guarded(&self) -> bool {
-        !matches!(self.actor.as_str(), "tui" | "cli:terminal" | "cli")
+        !matches!(self.actor.as_str(), "tui" | "cli:terminal")
+    }
+
+    /// Whether the item stands in a status the person decided: it is
+    /// accepted, built, dropped, superseded or answered now, and the person
+    /// set it to one of those. What the person decides is theirs, whoever
+    /// wrote the text: an agent may build what they accepted, nothing else.
+    fn persons_status(&self, kind: &str, key: &str) -> Result<bool> {
+        const DECIDED: &[&str] = &["accepted", "built", "dropped", "superseded", "answered"];
+        let decided = |v: &Value| {
+            v.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| DECIDED.contains(&s))
+        };
+        let Some((value, _)) = self.store.get(kind, key)? else {
+            return Ok(false);
+        };
+        if !decided(&value) {
+            return Ok(false);
+        }
+        for r in self.store.revisions(Some(kind), Some(key), u32::MAX)? {
+            if r.before.get("status") != r.after.get("status") && decided(&r.after) && self.is_persons(&r, kind, key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether any requirement in this area or milestone is the person's,
+    /// by text or by decision: then the area or milestone is theirs to
+    /// rename.
+    fn holds_persons(&self, field: &str, value: &str) -> Result<bool> {
+        for r in self.store.all_as::<Requirement>(REQUIREMENT)? {
+            let here = if field == "area" { &r.area } else { &r.milestone };
+            if here == value && (self.persons_item(REQUIREMENT, &r.id)? || self.persons_status(REQUIREMENT, &r.id)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the person ever wrote any of the item's text.
@@ -1134,6 +1173,12 @@ impl Spec {
     ) -> Result<Area> {
         let mut area = self.area(code)?;
         self.keep_persons_work(AREA, &area.code)?;
+        if self.guarded() && self.holds_persons("area", &area.code)? {
+            bail!(
+                "area {} holds the person's requirements: changing it is theirs to do",
+                area.code
+            );
+        }
         if let Some(title) = title {
             area.title = one_line(&title);
         }
@@ -1358,6 +1403,27 @@ impl Spec {
                 | (Status::Built, Status::Proposed | Status::Accepted)
                 | (Status::Dropped, Status::Proposed | Status::Accepted | Status::Built)
         );
+        if self.guarded() && status != r.status {
+            // The person's text or decision is not dropped by anyone else,
+            // and a status the person set is left only by building what
+            // they accepted (audit 4).
+            let text = self.persons_item(REQUIREMENT, &r.id)?;
+            let decided = self.persons_status(REQUIREMENT, &r.id)?;
+            if status == Status::Dropped && (text || decided) {
+                bail!(
+                    "{} is the person's: dropping it is theirs to do; propose a replacement instead",
+                    r.id
+                );
+            }
+            if decided && !(r.status == Status::Accepted && status == Status::Built) {
+                bail!(
+                    "{} is {} by the person's decision: moving it to {} is theirs to do",
+                    r.id,
+                    r.status.name(),
+                    status.name()
+                );
+            }
+        }
         if backward && self.guarded() {
             if self.persons_item(REQUIREMENT, &r.id)? {
                 bail!(
@@ -1423,6 +1489,10 @@ impl Spec {
         });
         if matches!(status, DecisionStatus::Accepted | DecisionStatus::Superseded) {
             self.owner_only(&format!("recording {id} as {}", status.name()))?;
+        }
+        if status == DecisionStatus::Accepted && self.guarded() {
+            let supersedes: Vec<String> = new.supersedes.iter().map(|s| s.trim().to_ascii_uppercase()).collect();
+            self.keep_supersession_for_person(&id, &supersedes)?;
         }
         let title = one_line(&new.title);
         if title.is_empty() {
@@ -1512,6 +1582,17 @@ impl Spec {
         Ok(d)
     }
 
+    /// A decision that supersedes the person's waits for the person to
+    /// accept it, whatever powers an agent holds (audit 4).
+    fn keep_supersession_for_person(&self, id: &str, supersedes: &[String]) -> Result<()> {
+        for old in supersedes {
+            if self.persons_item(DECISION, old)? || self.persons_status(DECISION, old)? {
+                bail!("{id} supersedes the person's {old}: it stays proposed until the person accepts it");
+            }
+        }
+        Ok(())
+    }
+
     /// Mark an open question answered by a decision. (CORE-010)
     pub fn answer_question(&mut self, id: &str, by: &str) -> Result<Decision> {
         let mut q = self.decision(id)?;
@@ -1524,6 +1605,18 @@ impl Spec {
         let answer = self.decision(by)?;
         if !answer.id.starts_with('D') {
             bail!("a question is answered by a decision (D-), not {}", answer.id);
+        }
+        // The person's question is answered by them, or by a decision they
+        // accepted; an agent proposes the decision instead (audit 4).
+        if self.guarded()
+            && (self.persons_item(DECISION, &q.id)? || self.persons_status(DECISION, &q.id)?)
+            && !(answer.status == DecisionStatus::Accepted && self.persons_status(DECISION, &answer.id)?)
+        {
+            bail!(
+                "{} is the person's question: it is answered by them, or by a decision they accepted; propose \
+                 one naming it",
+                q.id
+            );
         }
         q.status = DecisionStatus::Answered;
         q.answered_by = answer.id.clone();
@@ -1552,15 +1645,23 @@ impl Spec {
 
     pub fn set_decision_status(&mut self, id: &str, status: DecisionStatus) -> Result<Decision> {
         let mut d = self.decision(id)?;
-        if d.status != status
-            && status != DecisionStatus::Accepted
-            && self.guarded()
-            && self.persons_item(DECISION, &d.id)?
-        {
-            bail!(
-                "{} was written by the person: changing its status is theirs to do",
-                d.id
-            );
+        if d.status != status && self.guarded() {
+            if self.persons_status(DECISION, &d.id)? {
+                bail!(
+                    "{} is {} by the person's decision: changing it is theirs to do",
+                    d.id,
+                    d.status.name()
+                );
+            }
+            if status != DecisionStatus::Accepted && self.persons_item(DECISION, &d.id)? {
+                bail!(
+                    "{} was written by the person: changing its status is theirs to do",
+                    d.id
+                );
+            }
+            if status == DecisionStatus::Accepted {
+                self.keep_supersession_for_person(&d.id, &d.supersedes)?;
+            }
         }
         match (d.status, status) {
             (from, to) if from == to => return Ok(d),
@@ -1597,6 +1698,9 @@ impl Spec {
         let creating = existing.is_none();
         if !creating {
             self.keep_persons_work(MILESTONE, &id)?;
+            if self.guarded() && self.holds_persons("milestone", &id)? {
+                bail!("milestone {id} holds the person's requirements: changing it is theirs to do");
+            }
         }
         let mut m = match existing {
             Some(m) => m,
@@ -1657,9 +1761,9 @@ impl Spec {
         self.check_version(DOCUMENT, &slug, expect)?;
         let existing = self.store.get_as::<Document>(DOCUMENT, &slug)?.map(|(d, _)| d);
         let creating = existing.is_none();
-        if !creating {
-            self.keep_persons_work(DOCUMENT, &slug)?;
-        }
+        // Also when creating: a slug the person deleted stays deleted
+        // unless they bring it back (audit 4).
+        self.keep_persons_work(DOCUMENT, &slug)?;
         let mut d = existing.unwrap_or_else(|| Document {
             slug: slug.clone(),
             ..Document::default()
@@ -2095,10 +2199,13 @@ pub mod tests {
             spec.change("", |s| s.set_status("SAFE-005", Status::Proposed, None, None))
                 .is_err()
         );
-        spec.change("", |s| {
-            s.set_status("SAFE-001", Status::Dropped, None, Some("dup".into()))
-        })
-        .unwrap();
+        // Dropping the person's proposal is theirs too (audit 4).
+        assert!(
+            spec.change("", |s| {
+                s.set_status("SAFE-001", Status::Dropped, None, Some("dup".into()))
+            })
+            .is_err()
+        );
         std::fs::remove_dir_all(project).ok();
     }
 
@@ -2221,7 +2328,8 @@ pub mod tests {
         };
         for actor in ["mcp:test", "cli:script"] {
             spec.actor = actor.into();
-            spec.owner_powers = false;
+            // A script holds every power, as the CLI does; an agent here, write only.
+            spec.owner_powers = actor == "cli:script";
             // W1: a field the guard ran before is still the text.
             let detail = RequirementEdit {
                 detail: Some("Mine now.".into()),
@@ -2257,11 +2365,23 @@ pub mod tests {
             } else {
                 Vec::new()
             };
+            // Accepting a supersession of the person's decision is
+            // theirs (audit 4); proposing one is not.
+            let accepted = NewDecision {
+                title: format!("Instead, by {actor}"),
+                status: Some(DecisionStatus::Accepted),
+                supersedes: supersedes.clone(),
+                ..Default::default()
+            };
+            assert_eq!(
+                spec.change("", |s| s.add_decision(accepted)).is_err(),
+                !supersedes.is_empty(),
+                "{actor}: accepted supersession"
+            );
             let (new, _) = spec
                 .change("", |s| {
                     s.add_decision(NewDecision {
                         title: format!("Instead, by {actor}"),
-                        status: Some(DecisionStatus::Accepted),
                         supersedes,
                         ..Default::default()
                     })
@@ -2307,6 +2427,164 @@ pub mod tests {
             ..Default::default()
         };
         assert!(!edit(&mut spec, "SAFE-001", detail), "forged marking");
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Audit 4: what the person decided stands, against an agent with every
+    /// power and a script with the powers it really has. A status the person
+    /// set is not moved or dropped, an item in it is not reworded, their
+    /// question is not answered for them, their decision is not superseded
+    /// without them, and nothing they deleted or hold is rewritten.
+    #[test]
+    fn the_persons_decisions_stand() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let req = |statement: &str| NewRequirement {
+            area: "SAFE".into(),
+            statement: statement.into(),
+            ..Default::default()
+        };
+        let decision = |title: &str, question: bool| NewDecision {
+            title: title.into(),
+            question,
+            ..Default::default()
+        };
+        spec.actor = "mcp:agent".into();
+        spec.owner_powers = true;
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.set_milestone(
+                "M0",
+                MilestoneEdit {
+                    title: Some("First".into()),
+                    ..Default::default()
+                },
+            )?;
+            s.add_requirement(req("The agent's, accepted by the person."))?;
+            s.add_requirement(req("The agent's, to be built."))?;
+            s.add_decision(decision("The agent's proposal", false))
+        })
+        .unwrap();
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| {
+            s.set_status("SAFE-001", Status::Accepted, None, None)?;
+            s.set_status("SAFE-002", Status::Accepted, None, None)?;
+            let mut theirs = req("The person's proposal.");
+            theirs.milestone = "M0".into();
+            s.add_requirement(theirs)?;
+            s.add_decision(decision("The person's question?", true))?;
+            let mut accepted = decision("The person's decision", false);
+            accepted.status = Some(DecisionStatus::Accepted);
+            s.add_decision(accepted)?;
+            s.write_document(
+                "notes",
+                DocumentEdit {
+                    title: Some("Notes".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            s.delete_document("notes")?;
+            s.set_project(Some("The person's project".into()), None)
+        })
+        .unwrap();
+        let reword = || RequirementEdit {
+            statement: Some("Reworded.".into()),
+            ..Default::default()
+        };
+        for actor in ["mcp:test", "cli:script"] {
+            spec.actor = actor.into();
+            spec.owner_powers = true;
+            let refused = |spec: &mut Spec, what: &str, f: &dyn Fn(&mut Spec) -> Result<()>| {
+                assert!(spec.change("", |s| f(s)).is_err(), "{actor}: {what}");
+            };
+            // 1: a status the person set is theirs; so is an item in it.
+            refused(&mut spec, "propose the accepted", &|s| {
+                s.set_status("SAFE-001", Status::Proposed, None, None).map(drop)
+            });
+            refused(&mut spec, "reword the accepted", &|s| {
+                s.update_requirement("SAFE-001", reword(), None).map(drop)
+            });
+            refused(&mut spec, "reword through apply", &|s| {
+                crate::tools::apply(
+                    s,
+                    &[json!({"op": "edit_requirement", "id": "SAFE-001", "statement": "Reworded."})],
+                    "",
+                )
+                .map(drop)
+            });
+            // 2: neither the person's text nor their status is dropped.
+            refused(&mut spec, "drop the accepted", &|s| {
+                s.set_status("SAFE-001", Status::Dropped, None, Some("No.".into()))
+                    .map(drop)
+            });
+            refused(&mut spec, "drop the proposal", &|s| {
+                s.set_status("SAFE-003", Status::Dropped, None, Some("No.".into()))
+                    .map(drop)
+            });
+            // 3: the person's question is answered by them, or by a decision they accepted.
+            refused(&mut spec, "answer for them", &|s| {
+                s.answer_question("Q-001", "D-001").map(drop)
+            });
+            // 4: superseding their decision waits for them.
+            refused(&mut spec, "supersede, accepted", &|s| {
+                let mut new = decision("Instead", false);
+                new.status = Some(DecisionStatus::Accepted);
+                new.supersedes = vec!["D-002".into()];
+                s.add_decision(new).map(drop)
+            });
+            // 5: what they deleted, and what holds their requirements.
+            refused(&mut spec, "recreate their document", &|s| {
+                s.write_document(
+                    "notes",
+                    DocumentEdit {
+                        title: Some("Mine".into()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .map(drop)
+            });
+            refused(&mut spec, "retitle the area", &|s| {
+                s.update_area("SAFE", Some("Mine".into()), None, None).map(drop)
+            });
+            refused(&mut spec, "retitle the milestone", &|s| {
+                s.set_milestone(
+                    "M0",
+                    MilestoneEdit {
+                        title: Some("Mine".into()),
+                        ..Default::default()
+                    },
+                )
+                .map(drop)
+            });
+            refused(&mut spec, "rename the project", &|s| {
+                s.set_project(Some("Mine".into()), None)
+            });
+            let accept = spec.history(Some(REQUIREMENT), Some("SAFE-001"), 1).unwrap().remove(0);
+            refused(&mut spec, "revert their accept", &|s| s.revert(&accept.id).map(drop));
+        }
+        // What the person accepted is still built by the agent, and a
+        // proposal superseding their decision may be made, for them to accept.
+        spec.actor = "mcp:test".into();
+        spec.change("", |s| {
+            s.set_status("SAFE-002", Status::Built, Some("Tested.".into()), None)
+        })
+        .unwrap();
+        let (proposal, _) = spec
+            .change("", |s| {
+                let mut new = decision("Instead, for the person", false);
+                new.supersedes = vec!["D-002".into()];
+                s.add_decision(new)
+            })
+            .unwrap();
+        assert!(
+            spec.change("", |s| s.set_decision_status(&proposal.id, DecisionStatus::Accepted))
+                .is_err()
+        );
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| s.set_decision_status(&proposal.id, DecisionStatus::Accepted))
+            .unwrap();
         std::fs::remove_dir_all(project).ok();
     }
 
