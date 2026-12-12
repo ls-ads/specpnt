@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 918.4 460.0" width="919" height="460" font-family="'Cascadia Mono', 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', 'Liberation Mono', monospace" font-size="14" xml:space="preserve" style="white-space:pre">
+<title>specpnt's viewer: the requirements of a small made-up project, in three areas and two milestones, each with its status, and the selected one in detail</title>
+<rect width="918.4" height="460.0" rx="8" fill="#1e1e2e"/>
+<rect x="22.4" y="14.0" width="75.6" height="18.0" fill="#cba6f7"/>
+<text x="30.8" y="27.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#11111b" font-weight="bold">specpnt</text>
+<text x="106.4" y="27.0" textLength="109.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">harbour-tides</text>
+<text x="240.8" y="27.0" textLength="117.6" lengthAdjust="spacingAndGlyphs" fill="#cba6f7" font-weight="bold">1 Requirements</text>
+<text x="383.6" y="27.0" textLength="92.4" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">2 Decisions</text>
+<text x="501.2" y="27.0" textLength="75.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">3 Roadmap</text>
+<text x="602.0" y="27.0" textLength="92.4" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">4 Documents</text>
+<text x="719.6" y="27.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">5 Areas</text>
+<text x="803.6" y="27.0" textLength="75.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">6 History</text>
+<text x="22.4" y="45.0" textLength="873.6" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">┌Requirements · all · all areas────────────────────────────────────────────────────────────────────────┐</text>
+<text x="22.4" y="63.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="63.0" textLength="16.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">ID</text>
+<text x="123.2" y="63.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">Status</text>
+<text x="207.2" y="63.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">Priority</text>
+<text x="299.6" y="63.0" textLength="75.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">Statement</text>
+<text x="887.6" y="63.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<rect x="30.8" y="68.0" width="856.8" height="18.0" fill="#585b70"/>
+<text x="22.4" y="81.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="81.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">TIDE-001</text>
+<text x="123.2" y="81.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6e3a1">built</text>
+<text x="207.2" y="81.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">must@M0</text>
+<text x="299.6" y="81.0" textLength="487.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">Tide times for the next seven days load in under a second.</text>
+<text x="887.6" y="81.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="99.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="99.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">TIDE-002</text>
+<text x="123.2" y="99.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6e3a1">built</text>
+<text x="207.2" y="99.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">must@M0</text>
+<text x="299.6" y="99.0" textLength="394.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">Each prediction shows the station it came from.</text>
+<text x="887.6" y="99.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="117.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="117.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">TIDE-003</text>
+<text x="123.2" y="117.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#89b4fa">accepted</text>
+<text x="207.2" y="117.0" textLength="75.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">should@M0</text>
+<text x="299.6" y="117.0" textLength="327.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">A spring tide is marked two days ahead.</text>
+<text x="887.6" y="117.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="135.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="135.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">SYNC-001</text>
+<text x="123.2" y="135.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#89b4fa">accepted</text>
+<text x="207.2" y="135.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">must@M0</text>
+<text x="299.6" y="135.0" textLength="428.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">Every change made offline is kept until it is sent.</text>
+<text x="887.6" y="135.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="153.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="153.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">SYNC-002</text>
+<text x="123.2" y="153.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#fab387">proposed</text>
+<text x="207.2" y="153.0" textLength="75.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">should@M1</text>
+<text x="299.6" y="153.0" textLength="445.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">Two people editing one berth see each other's change.</text>
+<text x="887.6" y="153.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="171.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="171.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">VIEW-001</text>
+<text x="123.2" y="171.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6e3a1">built</text>
+<text x="207.2" y="171.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">must@M0</text>
+<text x="299.6" y="171.0" textLength="310.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">The day's arrivals fit on one screen.</text>
+<text x="887.6" y="171.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="189.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="189.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">VIEW-002</text>
+<text x="123.2" y="189.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#fab387">proposed</text>
+<text x="207.2" y="189.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">could@M1</text>
+<text x="299.6" y="189.0" textLength="268.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">Berths can be sorted by draught.</text>
+<text x="887.6" y="189.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="207.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="30.8" y="207.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">VIEW-003</text>
+<text x="123.2" y="207.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#6c7086">dropped</text>
+<text x="207.2" y="207.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">could@M1</text>
+<text x="299.6" y="207.0" textLength="193.2" lengthAdjust="spacingAndGlyphs" fill="#6c7086">A printed weekly sheet.</text>
+<text x="887.6" y="207.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">│</text>
+<text x="22.4" y="225.0" textLength="873.6" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">└──────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="22.4" y="243.0" textLength="873.6" lengthAdjust="spacingAndGlyphs" fill="#585b70">┌Detail────────────────────────────────────────────────────────────────────────────────────────────────┐</text>
+<text x="22.4" y="261.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="30.8" y="261.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cba6f7" font-weight="bold">TIDE-001</text>
+<text x="106.4" y="261.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6e3a1">built</text>
+<text x="887.6" y="261.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="279.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="887.6" y="279.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="297.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="30.8" y="297.0" textLength="487.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4" font-weight="bold">Tide times for the next seven days load in under a second.</text>
+<text x="887.6" y="297.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="315.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="887.6" y="315.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="333.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="30.8" y="333.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">area</text>
+<text x="114.8" y="333.0" textLength="285.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">TIDE — tide tables and predictions</text>
+<text x="887.6" y="333.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="351.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="30.8" y="351.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">priority</text>
+<text x="114.8" y="351.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">must</text>
+<text x="887.6" y="351.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="369.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="30.8" y="369.0" textLength="75.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">milestone</text>
+<text x="114.8" y="369.0" textLength="142.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">M0 — First season</text>
+<text x="887.6" y="369.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="387.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="30.8" y="387.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">created</text>
+<text x="114.8" y="387.0" textLength="84.0" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">2026-12-12</text>
+<text x="887.6" y="387.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="405.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="887.6" y="405.0" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#585b70">│</text>
+<text x="22.4" y="423.0" textLength="873.6" lengthAdjust="spacingAndGlyphs" fill="#585b70">└──────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="22.4" y="441.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#6c7086">gt view</text>
+<text x="98.0" y="441.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">/ find</text>
+<text x="165.2" y="441.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#6c7086">f status</text>
+<text x="249.2" y="441.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#6c7086">[] area</text>
+<text x="324.8" y="441.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#6c7086">a add</text>
+<text x="383.6" y="441.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">e edit</text>
+<text x="450.8" y="441.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#6c7086">A accept</text>
+<text x="534.8" y="441.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#6c7086">B build</text>
+<text x="610.4" y="441.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">D drop</text>
+<text x="677.6" y="441.0" textLength="84.0" lengthAdjust="spacingAndGlyphs" fill="#6c7086">p priority</text>
+<text x="778.4" y="441.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">u undo</text>
+<text x="845.6" y="441.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">? keys</text>
+</svg>

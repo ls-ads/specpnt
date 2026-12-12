@@ -1801,6 +1801,247 @@ mod tests {
             .collect()
     }
 
+    /// Writes docs/images/viewer.svg, the README's picture: the viewer as
+    /// it draws a small made-up spec, cell by cell, in the default theme's
+    /// colours. Run it with
+    /// `cargo test --lib -- --ignored write_the_readme_image`.
+    #[test]
+    #[ignore]
+    fn write_the_readme_image() {
+        use crate::model::{MilestoneStatus, Priority};
+        use crate::spec::{InitOptions, MilestoneEdit, NewDecision};
+        let project = temp_project();
+        let (mut spec, _) = Spec::init(
+            &project,
+            InitOptions {
+                name: Some("harbour-tides".into()),
+                owner: None,
+                folder: "spec".into(),
+                git: false,
+                remote: None,
+                create_remote: None,
+            },
+        )
+        .unwrap();
+        spec.actor = "cli:terminal".into();
+        let req = |area: &str, statement: &str, milestone: &str, status: Status, priority: Priority| NewRequirement {
+            area: area.into(),
+            statement: statement.into(),
+            milestone: milestone.into(),
+            status: Some(status),
+            priority: Some(priority),
+            why: "Harbour staff plan their day around it.".into(),
+            note: if status == Status::Built {
+                "tests/tides.rs".into()
+            } else {
+                String::new()
+            },
+            reason: if status == Status::Dropped {
+                "The port publishes its own.".into()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        };
+        spec.change("", |s| {
+            s.add_area("TIDE", "tide tables and predictions", "", None)?;
+            s.add_area("SYNC", "working offline and catching up", "", None)?;
+            s.add_area("VIEW", "what the harbour master sees", "", None)?;
+            for (id, title, status) in [
+                ("M0", "First season", MilestoneStatus::Current),
+                ("M1", "Second harbour", MilestoneStatus::Planned),
+            ] {
+                s.set_milestone(
+                    id,
+                    MilestoneEdit {
+                        title: Some(title.into()),
+                        status: Some(status),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            for r in [
+                req(
+                    "TIDE",
+                    "Tide times for the next seven days load in under a second.",
+                    "M0",
+                    Status::Built,
+                    Priority::Must,
+                ),
+                req(
+                    "TIDE",
+                    "Each prediction shows the station it came from.",
+                    "M0",
+                    Status::Built,
+                    Priority::Must,
+                ),
+                req(
+                    "TIDE",
+                    "A spring tide is marked two days ahead.",
+                    "M0",
+                    Status::Accepted,
+                    Priority::Should,
+                ),
+                req(
+                    "SYNC",
+                    "Every change made offline is kept until it is sent.",
+                    "M0",
+                    Status::Accepted,
+                    Priority::Must,
+                ),
+                req(
+                    "SYNC",
+                    "Two people editing one berth see each other's change.",
+                    "M1",
+                    Status::Proposed,
+                    Priority::Should,
+                ),
+                req(
+                    "VIEW",
+                    "The day's arrivals fit on one screen.",
+                    "M0",
+                    Status::Built,
+                    Priority::Must,
+                ),
+                req(
+                    "VIEW",
+                    "Berths can be sorted by draught.",
+                    "M1",
+                    Status::Proposed,
+                    Priority::Could,
+                ),
+                req(
+                    "VIEW",
+                    "A printed weekly sheet.",
+                    "M1",
+                    Status::Dropped,
+                    Priority::Could,
+                ),
+            ] {
+                s.add_requirement(r)?;
+            }
+            s.add_decision(NewDecision {
+                title: "Predictions are computed on the device".into(),
+                ..Default::default()
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let theme = Theme::catppuccin_mocha();
+        let mut app = App::new(&spec).unwrap();
+        app.status_filter = 0;
+        app.mode = Mode::Normal;
+        let (width, height) = (104u16, 24u16);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app, &theme)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        // The terminal's own colours: Catppuccin Mocha's base and text.
+        let (base, text) = ("#1e1e2e", "#cdd6f4");
+        let colour = |c: ratatui::style::Color, default: &str| -> String {
+            use ratatui::style::Color::*;
+            match c {
+                Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+                Reset => default.to_string(),
+                other => panic!("the default theme gives RGB colours, not {other:?}"),
+            }
+        };
+        let escape = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let (cw, ch, px, py) = (8.4, 18.0, 22.4, 14.0);
+        let (w, h) = (f64::from(width) * cw + 2.0 * px, f64::from(height) * ch + 2.0 * py);
+        let mut svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w:.1} {h:.1}\" width=\"{:.0}\" height=\"{:.0}\" \
+             font-family=\"'Cascadia Mono', 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', 'Liberation Mono', monospace\" \
+             font-size=\"14\" xml:space=\"preserve\" style=\"white-space:pre\">\n\
+             <title>specpnt's viewer: the requirements of a small made-up project, in three areas and two milestones, \
+             each with its status, and the selected one in detail</title>\n\
+             <rect width=\"{w:.1}\" height=\"{h:.1}\" rx=\"8\" fill=\"{base}\"/>\n",
+            w.ceil(),
+            h.ceil()
+        );
+        for y in 0..height {
+            // Backgrounds, as runs of one colour.
+            let mut x = 0;
+            while x < width {
+                let bg = buffer[(x, y)].bg;
+                let start = x;
+                while x < width && buffer[(x, y)].bg == bg {
+                    x += 1;
+                }
+                if bg != ratatui::style::Color::Reset {
+                    svg.push_str(&format!(
+                        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{ch:.1}\" fill=\"{}\"/>\n",
+                        px + f64::from(start) * cw,
+                        py + f64::from(y) * ch,
+                        f64::from(x - start) * cw,
+                        colour(bg, base)
+                    ));
+                }
+            }
+            // Text, as runs of one colour and weight.
+            let mut x = 0;
+            while x < width {
+                let cell = &buffer[(x, y)];
+                let (fg, bold) = (cell.fg, cell.modifier.contains(ratatui::style::Modifier::BOLD));
+                let start = x;
+                let mut run = String::new();
+                while x < width
+                    && buffer[(x, y)].fg == fg
+                    && buffer[(x, y)].modifier.contains(ratatui::style::Modifier::BOLD) == bold
+                {
+                    run.push_str(buffer[(x, y)].symbol());
+                    x += 1;
+                }
+                // Each piece of a run is held to its cells' width, so a font
+                // whose glyphs are wider or narrower still lines up (as
+                // storypnt's), and a gap of spaces is never collapsed: the run
+                // is cut at every gap of two or more.
+                let cells: Vec<char> = run.chars().collect();
+                let mut at = 0;
+                while at < cells.len() {
+                    while at < cells.len() && cells[at] == ' ' {
+                        at += 1;
+                    }
+                    let from = at;
+                    while at < cells.len() && !(cells[at] == ' ' && cells.get(at + 1).is_none_or(|c| *c == ' ')) {
+                        at += 1;
+                    }
+                    if at > from {
+                        let piece: String = cells[from..at].iter().collect();
+                        svg.push_str(&format!(
+                            "<text x=\"{:.1}\" y=\"{:.1}\" textLength=\"{:.1}\" lengthAdjust=\"spacingAndGlyphs\" \
+                             fill=\"{}\"{}>{}</text>\n",
+                            px + (f64::from(start) + from as f64) * cw,
+                            py + f64::from(y) * ch + 13.0,
+                            (at - from) as f64 * cw,
+                            colour(fg, text),
+                            if bold { " font-weight=\"bold\"" } else { "" },
+                            escape(&piece)
+                        ));
+                    }
+                }
+            }
+        }
+        svg.push_str("</svg>\n");
+        let shown: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(
+            !shown.contains(&project.display().to_string()) && !shown.contains("Andrew"),
+            "{shown}"
+        );
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/images/viewer.svg");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(&out, svg).unwrap();
+        for row in 0..height as usize {
+            println!(
+                "{}",
+                buffer.content()[row * width as usize..(row + 1) * width as usize]
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+            );
+        }
+        std::fs::remove_dir_all(project).ok();
+    }
+
     #[test]
     fn the_open_filter_leaves_standing_requirements_out() {
         let project = crate::spec::tests::temp_project();

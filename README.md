@@ -6,6 +6,8 @@ specpnt keeps a project's specification as data (requirements, decisions, milest
 
 Part of datapnt, with [gridpnt](https://github.com/ls-ads/gridpnt), [storypnt](https://github.com/ls-ads/storypnt), [filepnt](https://github.com/ls-ads/filepnt) and [modelpnt](https://github.com/ls-ads/modelpnt).
 
+![The viewer showing a made-up project's requirements in three areas and two milestones, each with its status and priority, and the selected requirement in detail below](docs/images/viewer.svg)
+
 ## What it does
 
 - Keeps requirements (`AREA-NNN`, never reused), decisions, open questions, milestones and documents in a SQLite database.
