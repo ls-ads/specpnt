@@ -70,4 +70,26 @@ mod tests {
             assert!(line.contains("content,write"), "{line}");
         }
     }
+
+    /// MCP-005: each MCP target prints the allowance and the launch flags
+    /// together, for the same powers.
+    #[test]
+    fn each_mcp_target_prints_the_allowance_and_the_flags_together() {
+        for target in super::TARGETS.iter().filter(|t| t.starts_with("mcp-")) {
+            let text = super::snippet(target).unwrap();
+            let allow = text
+                .lines()
+                .find(|l| l.starts_with("specpnt config set") && l.contains("--allow "))
+                .unwrap_or_else(|| panic!("{target}: no allowance line\n{text}"));
+            let powers: Vec<&str> = allow.rsplit(' ').next().unwrap().split(',').collect();
+            let launch = text
+                .lines()
+                .find(|l| !l.starts_with('#') && l.contains("specpnt") && l.contains("mcp") && l.contains("--allow-"))
+                .unwrap_or_else(|| panic!("{target}: no launch line\n{text}"));
+            for power in &powers {
+                assert!(launch.contains(&format!("--allow-{power}")), "{target}: {launch}");
+            }
+            assert_eq!(launch.matches("--allow-").count(), powers.len(), "{target}: {launch}");
+        }
+    }
 }
