@@ -1193,7 +1193,18 @@ fn run(args: Args) -> Result<ExitCode> {
             allow_accept,
             allow_push,
         } => {
-            let spec = open(&args, "mcp")?;
+            // With no spec found, start anyway and let every tool say to
+            // run `specpnt init` (convention A17): no powers apply, and
+            // nothing is written.
+            let home = match Home::find(args.spec.as_deref(), &std::env::current_dir()?) {
+                Ok(home) => home,
+                Err(error) => {
+                    let mut server = mcp::Server::without_spec(error.to_string());
+                    server.serve(io::stdin().lock(), io::stdout().lock())?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+            };
+            let spec = Spec::open(home, "mcp")?;
             // Co-grant (convention 8.3): a power is honoured only when the
             // person also allowed it for this spec, outside the project.
             // Otherwise refuse to start rather than drop it (8.5).

@@ -78,7 +78,11 @@ pub struct Powers {
 }
 
 pub struct Server {
-    spec: Spec,
+    /// None when no spec was found: the server still starts, and every
+    /// tool answers with `missing`, which names the command the person
+    /// runs (convention A17). Nothing is written meanwhile.
+    spec: Option<Spec>,
+    missing: String,
     powers: Powers,
 }
 
@@ -89,7 +93,28 @@ impl Server {
         spec.push_power = powers.push;
         spec.content_power = powers.content;
         spec.write_power = powers.write;
-        Server { spec, powers }
+        Server {
+            spec: Some(spec),
+            missing: String::new(),
+            powers,
+        }
+    }
+
+    /// A server for a folder with no spec: it lists every tool, and each
+    /// answers `missing` (convention A17).
+    pub fn without_spec(missing: String) -> Server {
+        Server {
+            spec: None,
+            missing,
+            powers: Powers::default(),
+        }
+    }
+
+    fn instructions(&self) -> String {
+        match self.spec {
+            Some(_) => instructions(self.powers),
+            None => format!("{INSTRUCTIONS}\n\nNo spec is open: {}", self.missing),
+        }
     }
 
     /// Record who is asking: `initialize` names the client, and so may a
@@ -108,8 +133,8 @@ impl Server {
                 .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
                 .take(40)
                 .collect();
-            if !name.is_empty() {
-                self.spec.actor = format!("mcp:{name}");
+            if let (false, Some(spec)) = (name.is_empty(), self.spec.as_mut()) {
+                spec.actor = format!("mcp:{name}");
             }
         }
     }
@@ -173,7 +198,7 @@ impl Server {
                 let result = match method {
                     "server/discover" => Ok(json!({
                         "supportedVersions": MODERN_VERSIONS, "capabilities": capabilities(),
-                        "instructions": instructions(self.powers), "ttlMs": LIST_TTL_MS, "cacheScope": "public"})),
+                        "instructions": self.instructions(), "ttlMs": LIST_TTL_MS, "cacheScope": "public"})),
                     _ => self.common(method, &params),
                 };
                 match result {
@@ -200,7 +225,7 @@ impl Server {
                     success(
                         id,
                         json!({"protocolVersion": version, "capabilities": capabilities(),
-                               "serverInfo": server_info(), "instructions": instructions(self.powers)}),
+                               "serverInfo": server_info(), "instructions": self.instructions()}),
                     )
                 }
                 "ping" => success(id, json!({})),
@@ -228,9 +253,14 @@ impl Server {
                 if tools::find(name).is_none() {
                     return Err((INVALID_PARAMS, format!("there is no tool `{name}`")));
                 }
-                let (text, failed) = match tools::run(&mut self.spec, name, &arguments) {
-                    Ok(value) => (serde_json::to_string(&value).unwrap_or_default(), false),
-                    Err(error) => (for_agent(&error), true),
+                let (text, failed) = match self.spec.as_mut() {
+                    // With no spec, `status` answers the sentence as its
+                    // result; every other tool fails with it.
+                    None => (self.missing.clone(), name != "status"),
+                    Some(spec) => match tools::run(spec, name, &arguments) {
+                        Ok(value) => (serde_json::to_string(&value).unwrap_or_default(), false),
+                        Err(error) => (for_agent(&error), true),
+                    },
                 };
                 Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
             }
@@ -335,7 +365,7 @@ mod tests {
         // The client's name goes into the actor (convention 1.3).
         server.answer(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
             "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "Claude Code"}}}));
-        assert_eq!(server.spec.actor, "mcp:Claude-Code");
+        assert_eq!(server.spec.as_ref().unwrap().actor, "mcp:Claude-Code");
         // Without powers: no changes to what exists, and no text back.
         let (text, failed) = call(&mut server, "add_area", json!({"code": "NAV", "title": "keys"}));
         assert!(failed && text.contains("--allow-write"), "{text}");
@@ -358,7 +388,7 @@ mod tests {
         assert!(failed && text.contains("--allow-content"), "{text}");
         // A person's files are theirs to replace, whatever was granted.
         let mut writer = Server::new(
-            server.spec,
+            server.spec.unwrap(),
             Powers {
                 content: true,
                 write: true,
@@ -382,12 +412,17 @@ mod tests {
         assert!(sync["inputSchema"]["properties"]["push"].is_object());
         assert_eq!(sync["annotations"]["openWorldHint"], true);
         assert!(tools.iter().all(|t| t["annotations"]["readOnlyHint"].is_boolean()));
-        let history = server.spec.history(None, Some("SAFE-001"), 5).unwrap();
+        let history = server
+            .spec
+            .as_ref()
+            .unwrap()
+            .history(None, Some("SAFE-001"), 5)
+            .unwrap();
         assert!(history[0].actor.starts_with("mcp"), "{}", history[0].actor);
         assert!(history[0].message.contains("from the chat"));
 
         let mut owner = Server::new(
-            server.spec,
+            server.spec.unwrap(),
             Powers {
                 accept: true,
                 ..Powers::default()

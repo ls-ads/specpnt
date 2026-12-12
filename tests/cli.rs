@@ -170,6 +170,54 @@ fn the_mcp_server_answers_on_stdio() {
     assert!(history.contains("mcp"), "{history}");
 }
 
+/// Convention A17: with no spec found the server still starts; `status`
+/// and every tool answer one sentence naming `specpnt init`, and nothing
+/// is written.
+#[test]
+fn the_mcp_server_starts_where_there_is_no_spec() {
+    let root = Folder::new("mcp-none");
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"add_requirement","arguments":{"area":"CORE","statement":"One."}}}"#,
+        "\n"
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(&root.0)
+        .env_remove("SPECPNT_SPEC")
+        .args(["mcp", "--allow-write"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    assert!(
+        replies[0]["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("specpnt init")
+    );
+    assert!(replies[1]["result"]["tools"].as_array().unwrap().len() > 30);
+    for (reply, failed) in [(&replies[2], false), (&replies[3], true)] {
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("run `specpnt init`"), "{text}");
+        assert_eq!(reply["result"]["isError"], failed);
+    }
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0, "nothing is written");
+}
+
 #[test]
 fn a_removal_spelt_in_another_case_does_not_block_commits() {
     let root = Folder::new("case");
