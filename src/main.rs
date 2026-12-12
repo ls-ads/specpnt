@@ -1466,11 +1466,17 @@ fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 fn requirement_line(r: &Value) -> String {
+    // Where it is placed: its milestone, or else its standing slot or phase.
     let milestone = str_of(r, "milestone");
-    let at = if milestone.is_empty() {
+    let placed = if milestone.is_empty() {
+        str_of(r, "placement")
+    } else {
+        milestone
+    };
+    let at = if placed.is_empty() {
         String::new()
     } else {
-        format!("@{milestone}")
+        format!("@{placed}")
     };
     let said = if r["said"].as_bool().unwrap_or(false) {
         " [said]"
@@ -1711,11 +1717,14 @@ fn print_status(s: &Value) {
     let c = &s["requirements"];
     println!("project    {}", str_of(s, "project"));
     println!(
-        "items      {} requirements ({} proposed, {} accepted, {} built, {} dropped), {} decisions, {} milestones, {} documents",
-        c.as_object()
-            .map_or(0, |m| m.values().filter_map(Value::as_u64).sum::<u64>()),
+        "items      {} requirements ({} proposed, {} accepted of which {} standing, {} built, {} dropped), {} decisions, {} milestones, {} documents",
+        ["proposed", "accepted", "built", "dropped"]
+            .iter()
+            .filter_map(|k| c[k].as_u64())
+            .sum::<u64>(),
         c["proposed"],
         c["accepted"],
+        c["standing"],
         c["built"],
         c["dropped"],
         s["decisions"],
@@ -1793,7 +1802,8 @@ fn print_overview(o: &Value) {
                 "  {:<8} {}  ({} open, {} built)",
                 str_of(a, "code"),
                 str_of(a, "title"),
-                c["proposed"].as_u64().unwrap_or(0) + c["accepted"].as_u64().unwrap_or(0),
+                c["proposed"].as_u64().unwrap_or(0) + c["accepted"].as_u64().unwrap_or(0)
+                    - c["standing"].as_u64().unwrap_or(0),
                 c["built"]
             );
         }

@@ -64,11 +64,16 @@ impl Snapshot {
         self.milestones.iter().find(|m| m.id == id)
     }
 
-    /// Counts by status, in status order.
+    /// Counts by status, and `standing`: how many of the accepted are
+    /// standing. It is a part of `accepted`, not added to the total.
     pub fn counts<'a>(requirements: impl Iterator<Item = &'a Requirement>) -> BTreeMap<&'static str, usize> {
         let mut counts: BTreeMap<&'static str, usize> = Status::ALL.iter().map(|s| (s.name(), 0)).collect();
+        counts.insert("standing", 0);
         for r in requirements {
             *counts.entry(r.status.name()).or_default() += 1;
+            if r.is_standing() {
+                *counts.entry("standing").or_default() += 1;
+            }
         }
         counts
     }
@@ -91,7 +96,7 @@ impl Filter {
     pub fn matches(&self, r: &Requirement) -> bool {
         self.area.as_ref().is_none_or(|a| a.eq_ignore_ascii_case(&r.area))
             && self.status.is_none_or(|s| s == r.status)
-            && (!self.open || matches!(r.status, Status::Proposed | Status::Accepted))
+            && (!self.open || r.is_open())
             && self
                 .milestone
                 .as_ref()

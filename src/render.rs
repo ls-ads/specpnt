@@ -114,7 +114,8 @@ hand.
 - Requirement IDs are permanent: `AREA-NNN`, never renumbered or reused. A dropped requirement stays, with \
 its reason.
 - Status runs proposed → accepted ({owner} agreed) → built (implemented and tested; the note cites what \
-proves it), or dropped with a reason.
+proves it), or dropped with a reason. A standing requirement is accepted and placed always: it holds at \
+every change, is judged at each milestone rather than built, and is not counted as open work.
 - Priority is must, should or could within the milestone named, or unstated when nobody said. Several \
 milestones may be current at once. A requirement outside the milestones names its place instead: a standing \
 slot such as always, or a phase.

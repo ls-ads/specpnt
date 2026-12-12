@@ -165,6 +165,22 @@ pub struct Requirement {
     pub placement: String,
 }
 
+/// The placement that makes an accepted requirement standing.
+pub const STANDING: &str = "always";
+
+impl Requirement {
+    /// Standing: accepted and placed "always". It holds at every change and
+    /// is judged at each milestone, never built, so it is not open work.
+    pub fn is_standing(&self) -> bool {
+        self.status == Status::Accepted && self.placement == STANDING
+    }
+
+    /// Work still to do: proposed, or accepted and not standing.
+    pub fn is_open(&self) -> bool {
+        matches!(self.status, Status::Proposed | Status::Accepted) && !self.is_standing()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DecisionStatus {

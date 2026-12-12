@@ -218,6 +218,35 @@ fn the_mcp_server_starts_where_there_is_no_spec() {
     assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0, "nothing is written");
 }
 
+/// The list line shows a standing slot where a milestone would go, and
+/// `--open` leaves a standing requirement out.
+#[test]
+fn a_standing_requirement_is_shown_but_not_open() {
+    let root = Folder::new("standing");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    specpnt(&root.0, &["area", "add", "CORE", "--title", "the core"]);
+    specpnt(
+        &root.0,
+        &[
+            "req",
+            "add",
+            "CORE",
+            "Reads well.",
+            "--placement",
+            "always",
+            "--priority",
+            "must",
+        ],
+    );
+    specpnt(&root.0, &["accept", "CORE-001"]);
+    let all = specpnt(&root.0, &["req", "list"]);
+    assert!(all.contains("must@always"), "{all}");
+    let open = specpnt(&root.0, &["req", "list", "--open"]);
+    assert!(!open.contains("CORE-001"), "{open}");
+    let status = specpnt(&root.0, &["status"]);
+    assert!(status.contains("1 accepted of which 1 standing"), "{status}");
+}
+
 #[test]
 fn a_removal_spelt_in_another_case_does_not_block_commits() {
     let root = Folder::new("case");

@@ -89,7 +89,7 @@ pub const TOOLS: &[Tool] = &[
         description: "Requirements, filtered. `open` lists those proposed or accepted (not built, not dropped).",
         write: false,
         properties: || {
-            json!({"area": s(), "status": status(), "open": b("Only proposed or accepted."),
+            json!({"area": s(), "status": status(), "open": b("Only work still to do: proposed, or accepted and not standing (placed always)."),
                    "milestone": s(), "priority": priority(), "said": b("Only the owner's own words."),
                    "query": d("Text to look for in the ID, statement, why or note.")})
         },

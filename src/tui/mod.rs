@@ -175,7 +175,7 @@ impl App {
             .iter()
             .filter(|r| match STATUS_FILTERS[self.status_filter] {
                 "all" => true,
-                "open" => matches!(r.status, Status::Proposed | Status::Accepted),
+                "open" => r.is_open(),
                 name => r.status.name() == name,
             })
             .filter(|r| area.is_none_or(|a| a == r.area))
@@ -1778,6 +1778,29 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect()
+    }
+
+    #[test]
+    fn the_open_filter_leaves_standing_requirements_out() {
+        let project = crate::spec::tests::temp_project();
+        let mut spec = crate::spec::tests::new_spec(&project);
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.add_requirement(crate::spec::NewRequirement {
+                area: "SAFE".into(),
+                statement: "Reads well.".into(),
+                placement: "always".into(),
+                ..Default::default()
+            })?;
+            s.set_status("SAFE-001", Status::Accepted, None, None)
+        })
+        .unwrap();
+        let mut app = App::new(&spec).unwrap();
+        assert_eq!(STATUS_FILTERS[app.status_filter], "open");
+        assert!(app.requirements().is_empty());
+        app.status_filter = 0;
+        assert_eq!(app.requirements().len(), 1);
+        std::fs::remove_dir_all(project).ok();
     }
 
     #[test]

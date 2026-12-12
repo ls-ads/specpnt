@@ -147,6 +147,26 @@ pub fn check(spec: &Spec) -> Result<Vec<Finding>> {
             }
         }
     }
+    // Standing requirements are never built, so they are easy to forget:
+    // say how many there are, to be judged at each milestone.
+    let standing: Vec<&str> = s
+        .requirements
+        .iter()
+        .filter(|r| r.is_standing())
+        .map(|r| r.id.as_str())
+        .collect();
+    if !standing.is_empty() {
+        found.push(finding(
+            "info",
+            standing[0],
+            format!(
+                "{} standing requirement{} ({}): judge them at each milestone",
+                standing.len(),
+                if standing.len() == 1 { "" } else { "s" },
+                standing.join(", ")
+            ),
+        ));
+    }
     for a in &s.areas {
         if !s.requirements.iter().any(|r| r.area == a.code) {
             found.push(finding("info", &a.code, "area has no requirements".into()));
@@ -236,6 +256,71 @@ pub fn check(spec: &Spec) -> Result<Vec<Finding>> {
 mod tests {
     use super::*;
     use crate::spec::{NewRequirement, tests::*};
+
+    /// A standing requirement (accepted, placed "always") is not open work,
+    /// is counted apart, and check names it so it is judged each milestone.
+    #[test]
+    fn standing_requirements_are_kept_apart_from_open_work() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let req = |placement: &str| NewRequirement {
+            area: "SAFE".into(),
+            statement: format!("Placed {placement}."),
+            placement: placement.into(),
+            milestone: if placement.is_empty() {
+                "M0".into()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        };
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.set_milestone(
+                "M0",
+                crate::spec::MilestoneEdit {
+                    title: Some("First".into()),
+                    ..Default::default()
+                },
+            )?;
+            s.add_requirement(req("always"))?;
+            s.add_requirement(req(""))?;
+            s.add_requirement(req("per target"))?;
+            s.add_requirement(req("always"))?;
+            for id in ["SAFE-001", "SAFE-002", "SAFE-003"] {
+                s.set_status(id, crate::model::Status::Accepted, None, None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let open: Vec<String> = spec
+            .requirements(&crate::spec::Filter {
+                open: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        // SAFE-004 is placed always but only proposed: still open work.
+        assert_eq!(open, ["SAFE-002", "SAFE-003", "SAFE-004"]);
+        let accepted = crate::spec::Filter {
+            status: Some(crate::model::Status::Accepted),
+            ..Default::default()
+        };
+        assert_eq!(spec.requirements(&accepted).unwrap().len(), 3);
+        let snapshot = spec.snapshot().unwrap();
+        let counts = crate::spec::Snapshot::counts(snapshot.requirements.iter());
+        assert_eq!((counts["accepted"], counts["standing"], counts["proposed"]), (3, 1, 1));
+        let found = check(&spec).unwrap();
+        assert!(
+            found
+                .iter()
+                .any(|f| f.level == "info" && f.message.starts_with("1 standing requirement (SAFE-001)")),
+            "{found:?}"
+        );
+        std::fs::remove_dir_all(project).ok();
+    }
 
     #[test]
     fn missing_references_and_unproven_builds_are_found() {
