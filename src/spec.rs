@@ -715,11 +715,27 @@ impl Spec {
         let Some((value, _)) = self.store.get(kind, key)? else {
             return Ok(false);
         };
+        // Newest first: the first status change found set the status the
+        // item has now. If the person set it, whichever status it is
+        // (proposed, open, a milestone's done), it is theirs (audit 6).
+        let changes: Vec<Revision> = self
+            .store
+            .revisions(Some(kind), Some(key), u32::MAX)?
+            .into_iter()
+            .filter(|r| r.before.get("status") != r.after.get("status") && !r.after.is_null())
+            .collect();
+        if let Some(latest) = changes.first()
+            && self.is_persons(latest, kind, key)?
+        {
+            return Ok(true);
+        }
+        // And a decided status stays theirs once they decided it, even after
+        // an agent built what they accepted.
         if !decided(&value) {
             return Ok(false);
         }
-        for r in self.store.revisions(Some(kind), Some(key), u32::MAX)? {
-            if r.before.get("status") != r.after.get("status") && decided(&r.after) && self.is_persons(&r, kind, key)? {
+        for r in &changes {
+            if decided(&r.after) && self.is_persons(r, kind, key)? {
                 return Ok(true);
             }
         }
@@ -1497,7 +1513,7 @@ impl Spec {
         }
         if status == DecisionStatus::Accepted && self.guarded() {
             let supersedes: Vec<String> = new.supersedes.iter().map(|s| s.trim().to_ascii_uppercase()).collect();
-            self.keep_supersession_for_person(&id, &supersedes)?;
+            self.keep_supersession_for_person(&id, &supersedes, &new.links)?;
         }
         let title = one_line(&new.title);
         if title.is_empty() {
@@ -1589,10 +1605,24 @@ impl Spec {
 
     /// A decision that supersedes the person's waits for the person to
     /// accept it, whatever powers an agent holds (audit 4).
-    fn keep_supersession_for_person(&self, id: &str, supersedes: &[String]) -> Result<()> {
-        for old in supersedes {
-            if self.persons_item(DECISION, old)? || self.persons_status(DECISION, old)? {
-                bail!("{id} supersedes the person's {old}: it stays proposed until the person accepts it");
+    fn keep_supersession_for_person(&self, id: &str, supersedes: &[String], links: &[Link]) -> Result<()> {
+        // Superseding, partly superseding or amending a decision changes it,
+        // and resolving a question answers it: all of them wait for the
+        // person when the decision or question is theirs (audit 6).
+        let changed = supersedes.iter().map(|old| ("supersedes", old.as_str())).chain(
+            links
+                .iter()
+                .filter(|l| matches!(l.kind.as_str(), "partly-supersedes" | "amends" | "resolves"))
+                .map(|l| (l.kind.as_str(), l.to.as_str())),
+        );
+        for (kind, old) in changed {
+            if crate::model::split_decision_id(old).is_ok()
+                && (self.persons_item(DECISION, old)? || self.persons_status(DECISION, old)?)
+            {
+                bail!(
+                    "{id} {} the person's {old}: it stays proposed until the person accepts it",
+                    kind.replace('-', " ")
+                );
             }
         }
         Ok(())
@@ -1665,7 +1695,7 @@ impl Spec {
                 );
             }
             if status == DecisionStatus::Accepted {
-                self.keep_supersession_for_person(&d.id, &d.supersedes)?;
+                self.keep_supersession_for_person(&d.id, &d.supersedes, &d.links)?;
             }
         }
         match (d.status, status) {
@@ -1820,6 +1850,18 @@ impl Spec {
             );
         }
         self.keep_persons_work(&r.kind, &r.key)?;
+        // Judged by what it would change now: an area or milestone that has
+        // come to hold the person's requirements is theirs (audit 6).
+        if self.guarded() && matches!(r.kind.as_str(), AREA | MILESTONE) {
+            let field = if r.kind == AREA { "area" } else { "milestone" };
+            if self.holds_persons(field, &r.key)? {
+                bail!(
+                    "{} {} holds the person's requirements: changing it is theirs to do",
+                    field,
+                    r.key
+                );
+            }
+        }
         let current = self.store.get(&r.kind, &r.key)?.map_or(Value::Null, |(v, _)| v);
         if current != r.after {
             bail!(
@@ -2790,6 +2832,135 @@ pub mod tests {
                 .any(|f| f.key == "A-001" && f.level == "error" && f.message.contains("revert it")),
             "{found:?}"
         );
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Audit 6, items 2 to 5: a link that changes the person's decision or
+    /// answers their question waits for them; a revert is judged by what
+    /// it would change now; any status the person set is theirs, proposed
+    /// included; and so is the status they gave a milestone.
+    #[test]
+    fn links_reverts_and_every_status_the_person_set_stay_theirs() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let in_m0 = |statement: &str| NewRequirement {
+            area: "SAFE".into(),
+            statement: statement.into(),
+            milestone: "M0".into(),
+            ..Default::default()
+        };
+        let linked = |link: &str, status: Option<DecisionStatus>| NewDecision {
+            title: format!("Linked {link}"),
+            status,
+            links: vec![Link::parse(link).unwrap()],
+            ..Default::default()
+        };
+        spec.actor = "mcp:agent".into();
+        spec.owner_powers = true;
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.set_milestone(
+                "M0",
+                MilestoneEdit {
+                    title: Some("First".into()),
+                    ..Default::default()
+                },
+            )?;
+            s.set_milestone(
+                "M1",
+                MilestoneEdit {
+                    title: Some("Second".into()),
+                    ..Default::default()
+                },
+            )?;
+            s.set_milestone(
+                "M0",
+                MilestoneEdit {
+                    title: Some("First, renamed".into()),
+                    ..Default::default()
+                },
+            )?;
+            s.add_requirement(in_m0("The agent's, accepted by the person."))?;
+            s.add_requirement(in_m0("The agent's, sent back by the person."))?;
+            s.set_status("SAFE-002", Status::Accepted, None, None)?;
+            Ok(())
+        })
+        .unwrap();
+        let rename = spec.history(Some(MILESTONE), Some("M0"), 1).unwrap().remove(0);
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| {
+            s.add_decision(NewDecision {
+                title: "The person's decision".into(),
+                status: Some(DecisionStatus::Accepted),
+                ..Default::default()
+            })?;
+            s.add_decision(NewDecision {
+                title: "The person's question?".into(),
+                question: true,
+                ..Default::default()
+            })?;
+            s.set_status("SAFE-001", Status::Accepted, None, None)?;
+            s.set_status("SAFE-002", Status::Proposed, None, None)?;
+            s.set_milestone(
+                "M1",
+                MilestoneEdit {
+                    status: Some(MilestoneStatus::Done),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        for actor in ["mcp:test", "cli:script"] {
+            spec.actor = actor.into();
+            spec.owner_powers = true;
+            let refused = |spec: &mut Spec, what: &str, f: &dyn Fn(&mut Spec) -> Result<()>| {
+                assert!(spec.change("", |s| f(s)).is_err(), "{actor}: {what}");
+            };
+            // 2: links that change the person's decision or answer their question.
+            for link in ["partly-supersedes:D-001", "amends:D-001", "resolves:Q-001"] {
+                refused(&mut spec, link, &|s| {
+                    s.add_decision(linked(link, Some(DecisionStatus::Accepted))).map(drop)
+                });
+            }
+            // 3: a revert judged by what it would change now.
+            refused(
+                &mut spec,
+                "revert the rename of a milestone holding the person's",
+                &|s| s.revert(&rename.id).map(drop),
+            );
+            // 4: a status the person set, proposed included.
+            refused(&mut spec, "drop what the person sent back", &|s| {
+                s.set_status("SAFE-002", Status::Dropped, None, Some("No.".into()))
+                    .map(drop)
+            });
+            refused(&mut spec, "accept what the person sent back", &|s| {
+                s.set_status("SAFE-002", Status::Accepted, None, None).map(drop)
+            });
+            // 5: the person's milestone status.
+            refused(&mut spec, "undo the person's done", &|s| {
+                s.set_milestone(
+                    "M1",
+                    MilestoneEdit {
+                        status: Some(MilestoneStatus::Current),
+                        ..Default::default()
+                    },
+                )
+                .map(drop)
+            });
+        }
+        // Proposed, a linked decision waits for the person, who accepts it.
+        spec.actor = "mcp:test".into();
+        let (proposal, _) = spec
+            .change("", |s| s.add_decision(linked("resolves:Q-001", None)))
+            .unwrap();
+        assert!(
+            spec.change("", |s| s.set_decision_status(&proposal.id, DecisionStatus::Accepted))
+                .is_err()
+        );
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| s.set_decision_status(&proposal.id, DecisionStatus::Accepted))
+            .unwrap();
         std::fs::remove_dir_all(project).ok();
     }
 
