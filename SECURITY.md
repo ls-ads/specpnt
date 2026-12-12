@@ -47,7 +47,17 @@ specpnt counts a CLI run as yours (`cli:terminal`) when its input is a
 terminal, and as a script (`cli:script`) otherwise. That is a convention,
 not a proof: an agent with a shell can run specpnt under a pseudo-terminal
 and be recorded as you, and an agent with a shell can also run any
-command you can. The guards limit the MCP server. When they matter, give an
+command you can. The guards limit the MCP server.
+
+Revisions from before specpnt told these apart are recorded as plain `cli`,
+and the guard counts those on accepted and built items as yours, although
+agents' scripts made many of them. `specpnt author set --from cli --to
+cli:script` counts them as agent work instead, so agents may edit them. It
+is yours to run: it asks for the project's name typed at a terminal, it is
+no MCP tool, and it refuses to run from a script. It rewrites nothing: the
+journal keeps what was recorded, the marking is a revision of its own, and
+it only ever marks revisions as agent work, never as yours. `--plan` lists,
+by ID, what agents could then edit. When they matter, give an
 agent the server and not a shell.
 
 On Windows the per-user folder is read through `reg.exe`, whose output is in

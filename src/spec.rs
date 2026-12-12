@@ -177,6 +177,40 @@ pub struct DocumentEdit {
     pub after: Option<String>,
 }
 
+/// Where markings of revisions as agent work are kept: a kind of its own,
+/// never rendered, journaled like every change.
+pub const ATTRIBUTION: &str = "attribution";
+
+/// Which re-markings there are: the actors recorded before specpnt told
+/// the person from a script (`cli`), or at a terminal (`cli:terminal`,
+/// which a pseudo-terminal can pass for), become a script's (`cli:script`).
+/// Nothing is ever marked as the person's.
+fn check_author_change(from: &str, to: &str) -> Result<()> {
+    if !matches!(from, "cli" | "cli:terminal") {
+        bail!("`--from` is `cli` or `cli:terminal`, not `{from}`");
+    }
+    if to != "cli:script" {
+        bail!("`--to` is `cli:script`: revisions are only ever marked as agent work, not `{to}`");
+    }
+    Ok(())
+}
+
+/// What of an item is its text, for the person's-work guard: everything
+/// but its status, the build note, the drop reason and date, the answer
+/// link and appended notes.
+fn text_of(value: &Value) -> Value {
+    const NOT_TEXT: &[&str] = &["status", "note", "reason", "dropped", "notes", "answered_by"];
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| !NOT_TEXT.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+        value => value.clone(),
+    }
+}
+
 /// How the CLI is recorded: `cli:terminal` when it runs at a terminal, so
 /// a person is typing, and `cli:script` otherwise, as when an agent runs it
 /// from its shell (convention 1.3 and 9). A person piping into specpnt is
@@ -645,16 +679,9 @@ impl Spec {
     /// that field. Status, the build note, the drop reason and date, the
     /// answer link and appended notes are not the item's text.
     fn author_of(&self, kind: &str, key: &str, field: Option<&str>) -> Result<Option<Revision>> {
-        const NOT_TEXT: &[&str] = &["status", "note", "reason", "dropped", "notes", "answered_by"];
-        let text = |value: &Value| match (field, value) {
-            (Some(field), value) => value.get(field).cloned().unwrap_or(Value::Null),
-            (None, Value::Object(map)) => Value::Object(
-                map.iter()
-                    .filter(|(k, _)| !NOT_TEXT.contains(&k.as_str()))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            ),
-            (None, value) => value.clone(),
+        let text = |value: &Value| match field {
+            Some(field) => value.get(field).cloned().unwrap_or(Value::Null),
+            None => text_of(value),
         };
         Ok(self
             .store
@@ -664,7 +691,7 @@ impl Spec {
     }
 
     fn is_persons(&self, revision: &Revision, kind: &str, key: &str) -> Result<bool> {
-        Ok(match revision.actor.as_str() {
+        Ok(match self.actor_of(revision)?.as_str() {
             "tui" | "cli:terminal" => true,
             "cli" => {
                 let status = self.store.get(kind, key)?.and_then(|(v, _)| v.get("status").cloned());
@@ -677,13 +704,105 @@ impl Spec {
         })
     }
 
+    /// Who a revision is counted as: its recorded actor, unless the person
+    /// has since marked such revisions as agent work (`specpnt author set`).
+    /// The journal keeps what was recorded; the marking is a revision of
+    /// its own, so nothing is rewritten.
+    fn actor_of(&self, revision: &Revision) -> Result<String> {
+        for (marking, _) in self.store.all(ATTRIBUTION)? {
+            let from = marking.get("from").and_then(Value::as_str);
+            let before = marking.get("before_ms").and_then(Value::as_i64).unwrap_or(i64::MIN);
+            if from == Some(revision.actor.as_str())
+                && revision.at < before
+                && let Some(to) = marking.get("to").and_then(Value::as_str)
+            {
+                return Ok(to.to_string());
+            }
+        }
+        Ok(revision.actor.clone())
+    }
+
+    /// The items whose text the guard counts as the person's now, but
+    /// would not once revisions by `from` before `before_ms` are agent
+    /// work, and how many revisions that marks. Keys only, never text.
+    pub fn author_plan(&self, from: &str, before_ms: i64) -> Result<(usize, Vec<(String, String)>)> {
+        check_author_change(from, "cli:script")?;
+        let revisions = self
+            .store
+            .all_revisions()?
+            .into_iter()
+            .filter(|r| r.actor == from && r.at < before_ms && self.actor_of(r).map(|a| a == from).unwrap_or(false))
+            .count();
+        let mut released = Vec::new();
+        for kind in [REQUIREMENT, DECISION, MILESTONE, DOCUMENT, AREA, PROJECT] {
+            for (value, _) in self.store.all(kind)? {
+                let key = match kind {
+                    PROJECT => "project".to_string(),
+                    _ => ["id", "slug", "code"]
+                        .iter()
+                        .find_map(|f| value.get(*f).and_then(Value::as_str))
+                        .unwrap_or_default()
+                        .to_string(),
+                };
+                if let Some(author) = self.author_of(kind, &key, None)?
+                    && author.actor == from
+                    && author.at < before_ms
+                    && self.is_persons(&author, kind, &key)?
+                {
+                    released.push((kind.to_string(), key));
+                }
+            }
+        }
+        Ok((revisions, released))
+    }
+
+    /// Mark the revisions recorded as `from` before `before_ms` as agent
+    /// work (`to`), for the person's-work guard. Only the person may, at a
+    /// terminal: never over MCP, nor from a script, since an agent able to
+    /// count the person's text as its own would make the guard mean nothing.
+    pub fn set_author(&mut self, from: &str, to: &str, before_ms: i64) -> Result<(usize, String)> {
+        if self.actor != "cli:terminal" {
+            bail!("marking revisions as agent work is the person's, at a terminal: `specpnt author set`");
+        }
+        check_author_change(from, to)?;
+        let (count, _) = self.author_plan(from, before_ms)?;
+        if count == 0 {
+            bail!(
+                "no revisions recorded as `{from}` before {} are left to mark",
+                time::stamp(before_ms)
+            );
+        }
+        let key = format!("A-{:03}", self.store.all(ATTRIBUTION)?.len() + 1);
+        let marking = json!({"from": from, "to": to, "before_ms": before_ms,
+                             "before": time::rfc3339(before_ms), "revisions": count});
+        self.record(
+            ATTRIBUTION,
+            &key,
+            Some(marking),
+            format!(
+                "mark {count} revisions by {from} before {} as {to}",
+                time::stamp(before_ms)
+            ),
+        )?;
+        Ok((count, key))
+    }
+
     /// Over MCP a field the person wrote is added to, never replaced or
     /// cleared: the agent's text follows theirs on a new line.
+    ///
+    /// Any revision of the person's to the field counts, not only the
+    /// latest: otherwise an agent's first addition would make it the
+    /// field's latest writer, and its next could replace the person's part.
     fn add_to_persons(&self, kind: &str, key: &str, field: &str, current: &str, new: &str) -> Result<String> {
-        let persons = match self.author_of(kind, key, Some(field))? {
-            Some(author) => self.actor.starts_with("mcp") && self.is_persons(&author, kind, key)?,
-            None => false,
-        };
+        let mut persons = false;
+        if self.actor.starts_with("mcp") {
+            for r in self.store.revisions(Some(kind), Some(key), u32::MAX)? {
+                if r.before.get(field) != r.after.get(field) && self.is_persons(&r, kind, key)? {
+                    persons = true;
+                    break;
+                }
+            }
+        }
         Ok(if persons && !current.is_empty() && current != new {
             format!("{current}\n{new}")
         } else {
@@ -1064,7 +1183,6 @@ impl Spec {
     pub fn update_requirement(&mut self, id: &str, edit: RequirementEdit, expect: Option<i64>) -> Result<Requirement> {
         let mut r = self.requirement(id)?;
         self.check_version(REQUIREMENT, &r.id, expect)?;
-        self.keep_persons_work(REQUIREMENT, &r.id)?;
         let agreed = matches!(r.status, Status::Accepted | Status::Built);
         let before = r.clone();
         if let Some(statement) = edit.statement {
@@ -1084,7 +1202,12 @@ impl Spec {
             r.milestone = self.check_milestone(&milestone)?;
         }
         if let Some(note) = edit.note {
-            r.note = note.trim().to_string();
+            r.note = self.add_to_persons(REQUIREMENT, &r.id, "note", &r.note, note.trim())?;
+        }
+        // A note is not the item's text: only an edit that changes the text
+        // is held to the person's-work guard (a note alone passes).
+        if text_of(&serde_json::to_value(&before)?) != text_of(&serde_json::to_value(&r)?) {
+            self.keep_persons_work(REQUIREMENT, &r.id)?;
         }
         if let Some(said) = edit.said {
             if said && !r.said {
@@ -1865,6 +1988,15 @@ pub mod tests {
             })
             .unwrap();
         assert_eq!(r.0.note, "Mine.\nTheirs.");
+        // A note alone, through an edit, is not a replacement of the text.
+        let note = RequirementEdit {
+            note: Some("Seen again.".into()),
+            ..Default::default()
+        };
+        let (r, _) = spec
+            .change("", |s| s.update_requirement("SAFE-001", note, None))
+            .unwrap();
+        assert_eq!(r.note, "Mine.\nTheirs.\nSeen again.");
         assert!(
             spec.change("", |s| s.set_status("SAFE-005", Status::Proposed, None, None))
                 .is_err()
@@ -1873,6 +2005,82 @@ pub mod tests {
             s.set_status("SAFE-001", Status::Dropped, None, Some("dup".into()))
         })
         .unwrap();
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Revisions recorded as the person before specpnt told the person from
+    /// a script can be counted as agent work, by the person at a terminal
+    /// only; nothing is rewritten, and later revisions stay theirs.
+    #[test]
+    fn only_the_person_counts_their_revisions_as_agent_work() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        spec.actor = "cli".into();
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.add_requirement(NewRequirement {
+                area: "SAFE".into(),
+                statement: "Loaded by an agent's script.".into(),
+                status: Some(Status::Accepted),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        let cut = crate::time::now_ms() + 1;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| {
+            s.add_requirement(NewRequirement {
+                area: "SAFE".into(),
+                statement: "Typed by the person.".into(),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        let reword = |spec: &mut Spec, id: &str| {
+            let edit = RequirementEdit {
+                why: Some("Reworded.".into()),
+                ..Default::default()
+            };
+            spec.change("", |s| s.update_requirement(id, edit, None)).is_ok()
+        };
+        // Neither an agent nor a script may lift the guard, whatever it asks.
+        for actor in ["mcp:test", "cli:script", "cli", "tui"] {
+            spec.actor = actor.into();
+            assert!(
+                spec.change("", |s| s.set_author("cli", "cli:script", cut)).is_err(),
+                "{actor}"
+            );
+        }
+        spec.actor = "cli:terminal".into();
+        assert!(
+            spec.change("", |s| s.set_author("cli", "cli:terminal", cut)).is_err(),
+            "never to the person"
+        );
+        assert!(
+            spec.change("", |s| s.set_author("tui", "cli:script", cut)).is_err(),
+            "the viewer is the person"
+        );
+        let (count, released) = spec.author_plan("cli", cut).unwrap();
+        assert!(count >= 2, "{count}");
+        assert!(
+            released.contains(&("requirement".to_string(), "SAFE-001".to_string())),
+            "{released:?}"
+        );
+        spec.actor = "mcp:test".into();
+        assert!(!reword(&mut spec, "SAFE-001"), "guarded until the person marks it");
+        spec.actor = "cli:terminal".into();
+        let ((marked, key), _) = spec.change("", |s| s.set_author("cli", "cli:script", cut)).unwrap();
+        assert_eq!((marked, key.as_str()), (count, "A-001"));
+        // The journal still says what was recorded.
+        let first = spec.history(Some(REQUIREMENT), Some("SAFE-001"), 1).unwrap().remove(0);
+        assert_eq!(first.actor, "cli");
+        spec.actor = "mcp:test".into();
+        assert!(reword(&mut spec, "SAFE-001"), "agent work now");
+        assert!(!reword(&mut spec, "SAFE-002"), "the person's own stays guarded");
+        // An agent cannot undo the marking: it is the person's revision.
+        let marking = spec.history(Some(ATTRIBUTION), Some("A-001"), 1).unwrap().remove(0);
+        assert!(spec.change("", |s| s.revert(&marking.id)).is_err());
         std::fs::remove_dir_all(project).ok();
     }
 

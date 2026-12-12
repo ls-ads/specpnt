@@ -181,6 +181,9 @@ enum Command {
         #[arg(long)]
         push: bool,
     },
+    /// Who the spec's revisions are counted as, for the guard on the person's work.
+    #[command(subcommand)]
+    Author(AuthorCommand),
     /// Rebuild the database from the journal, dropping what only the database had.
     Rebuild {
         /// Instead, write revisions only the database has back into the journal.
@@ -461,6 +464,27 @@ enum MilestoneCommand {
         /// What shows it built: a built/ record, commits, test runs.
         #[arg(long)]
         evidence: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthorCommand {
+    /// Count revisions recorded as you, from before specpnt told you from a
+    /// script, as agent work, so agents may edit what they wrote. Asks for the
+    /// project's name typed on a terminal; never offered to agents.
+    Set {
+        /// The recorded actor: `cli` (before the change) or `cli:terminal`.
+        #[arg(long, value_parser = ["cli", "cli:terminal"])]
+        from: String,
+        /// What they count as: only `cli:script`, agent work.
+        #[arg(long, value_parser = ["cli:script"])]
+        to: String,
+        /// Only revisions before this day (YYYY-MM-DD, UTC); now when left out.
+        #[arg(long)]
+        before: Option<String>,
+        /// List what would change, by ID, and change nothing.
+        #[arg(long)]
+        plan: bool,
     },
 }
 
@@ -1072,6 +1096,54 @@ fn run(args: Args) -> Result<ExitCode> {
         Command::Sync { push } => {
             let mut spec = open(&args, "cli")?;
             call(&mut spec, "sync", json!({"push": push}))
+        }
+        Command::Author(AuthorCommand::Set { from, to, before, plan }) => {
+            let before_ms = match before {
+                Some(day) => {
+                    specpnt::time::day_start(day).with_context(|| format!("`{day}` is not a date: YYYY-MM-DD"))?
+                }
+                None => specpnt::time::now_ms(),
+            };
+            let mut spec = open(&args, "cli")?;
+            let (count, released) = spec.author_plan(from, before_ms)?;
+            if *plan {
+                let items: Vec<Value> = released
+                    .iter()
+                    .map(|(kind, key)| json!({"kind": kind, "key": key}))
+                    .collect();
+                let value = json!({"result": {"revisions": count, "items": items}});
+                if json_out {
+                    print_json(&value);
+                } else {
+                    println!(
+                        "{count} revisions recorded as {from} before {} would count as {to}; agents could then edit:",
+                        specpnt::time::stamp(before_ms)
+                    );
+                    for (kind, key) in &released {
+                        println!("  {kind} {key}");
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            // Counting the person's revisions as an agent's lifts the guard
+            // on them: the person's to do, typed, at a terminal (SAFE-006).
+            let name = spec.project()?.name;
+            eprintln!(
+                "This counts {count} revisions recorded as {from} before {} as agent work: agents may then edit \
+                 {} items. Nothing is rewritten, and the marking can be reverted.",
+                specpnt::time::stamp(before_ms),
+                released.len()
+            );
+            typed_name(&name, "go ahead", "specpnt author set")?;
+            let ((count, key), outcome) = spec.change("", |s| s.set_author(from, to, before_ms))?;
+            let value = tools::compact(json!({"result": {"marking": key, "revisions": count},
+                                              "changed": {"commit": outcome.commit}}));
+            if json_out {
+                print_json(&value);
+            } else {
+                println!("{key}: {count} revisions now count as {to}");
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Command::Rebuild { to_journal } => {
             let mut spec = open(&args, "cli")?;

@@ -336,7 +336,9 @@ fn the_table_the_manifest_and_the_help_agree() {
     }
     // The other way: a CLI command is an operation unless it is for the
     // person only (convention 9) or is setup.
-    let human = ["view", "init", "install", "tools", "rebuild", "mcp", "config", "help"];
+    let human = [
+        "view", "init", "install", "tools", "rebuild", "author", "mcp", "config", "help",
+    ];
     let help = specpnt(&root.0, &["--help"]);
     let commands: Vec<&str> = help
         .lines()
@@ -376,4 +378,46 @@ fn rebuild_needs_the_name_typed_on_a_terminal() {
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("typed on a terminal"), "{error}");
+}
+
+/// Counting the person's revisions as agent work is theirs, at a terminal:
+/// a script may see the plan, by ID only, but not carry it out, and an
+/// agent over MCP has no such operation.
+#[test]
+fn only_a_terminal_marks_revisions_as_agent_work() {
+    let root = Folder::new("author");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_specpnt"))
+            .current_dir(&root.0)
+            .env_remove("SPECPNT_SPEC")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let plan = run(&[
+        "author",
+        "set",
+        "--from",
+        "cli",
+        "--to",
+        "cli:script",
+        "--plan",
+        "--json",
+    ]);
+    assert!(plan.status.success(), "{}", String::from_utf8_lossy(&plan.stderr));
+    let done = run(&["author", "set", "--from", "cli:script", "--to", "cli:script"]);
+    assert_eq!(done.status.code(), Some(2), "only cli or cli:terminal");
+    let done = run(&["author", "set", "--from", "cli", "--to", "cli:terminal"]);
+    assert_eq!(done.status.code(), Some(2), "never to the person");
+    let done = run(&["author", "set", "--from", "cli:terminal", "--to", "cli:script"]);
+    assert!(!done.status.success());
+    let mcp = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(&root.0)
+        .args(["tools", "--json"])
+        .output()
+        .unwrap();
+    let tools = String::from_utf8_lossy(&mcp.stdout);
+    assert!(!tools.contains("author"), "no MCP tool for it");
 }

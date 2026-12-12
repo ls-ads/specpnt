@@ -53,6 +53,29 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
+/// The first millisecond of a `YYYY-MM-DD` day in UTC.
+pub fn day_start(text: &str) -> Option<i64> {
+    if !is_date(text) {
+        return None;
+    }
+    let y: i64 = text[0..4].parse().ok()?;
+    let m: i64 = text[5..7].parse().ok()?;
+    let d: i64 = text[8..10].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days since 1970-01-01, the inverse of `civil`.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let ms = days * 86_400_000;
+    (date(ms) == text).then_some(ms)
+}
+
 /// True for a `YYYY-MM-DD` date.
 pub fn is_date(text: &str) -> bool {
     let b = text.as_bytes();
@@ -75,5 +98,9 @@ mod tests {
         assert_eq!(stamp(1_765_411_200_000 + 3_723_000), "2025-12-11 01:02:03");
         assert_eq!(rfc3339(1_765_411_200_000 + 3_723_000), "2025-12-11T01:02:03Z");
         assert!(is_date("2026-12-11") && !is_date("2026-1-11"));
+        assert_eq!(day_start("2025-12-11"), Some(1_765_411_200_000));
+        assert_eq!(day_start("1970-01-01"), Some(0));
+        assert_eq!(day_start("2024-02-29").map(date).as_deref(), Some("2024-02-29"));
+        assert_eq!(day_start("2025-02-30"), None);
     }
 }
