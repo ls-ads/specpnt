@@ -649,14 +649,18 @@ impl Spec {
     /// as kept.
     pub fn edited_by_hand(&self) -> Result<Vec<String>> {
         let manifest = render::Manifest::load(&self.home)?;
-        Ok(manifest
-            .files
-            .iter()
-            .filter(|(path, written)| {
-                fs::read_to_string(self.home.dir.join(path)).is_ok_and(|text| render::hash(&text) != **written)
-            })
-            .map(|(path, _)| path.clone())
-            .collect())
+        let mut edited = Vec::new();
+        for (path, written) in &manifest.files {
+            let changed = match render::on_disk(&self.home.dir.join(path))? {
+                render::OnDisk::Text(text) => render::hash(&text) != *written,
+                render::OnDisk::NotText => true,
+                render::OnDisk::Absent => false,
+            };
+            if changed {
+                edited.push(path.clone());
+            }
+        }
+        Ok(edited)
     }
 
     /// Commit the files specpnt owns, if any changed.
@@ -724,15 +728,20 @@ impl Spec {
     /// ever accepted, built or superseded are the person's, until the
     /// person marks such revisions as agent work (`specpnt author set`).
     fn keep_persons_work(&self, kind: &str, key: &str) -> Result<()> {
-        if self.guarded()
-            && (self.persons_item(kind, key)? || self.persons_status(kind, key)? || self.persons_answer(kind, key)?)
-        {
+        if self.guarded() && self.persons(kind, key)? {
             bail!(
                 "{key} was written by the person, not an agent: an agent does not replace their work under any \
                  power. Ask them to change it, or add a note or a proposed item instead"
             );
         }
         Ok(())
+    }
+
+    /// Whether an item is the person's, for every guard: they wrote text of
+    /// it, set its status last, or chose it as the answer to their question
+    /// (audit 9 A: one predicate, so no guard leaves a case out).
+    fn persons(&self, kind: &str, key: &str) -> Result<bool> {
+        Ok(self.persons_item(kind, key)? || self.persons_status(kind, key)? || self.persons_answer(kind, key)?)
     }
 
     /// Whether a decision is the answer the person gave a question: from
@@ -833,7 +842,7 @@ impl Spec {
     fn holds_persons(&self, field: &str, value: &str) -> Result<bool> {
         for r in self.store.all_as::<Requirement>(REQUIREMENT)? {
             let here = if field == "area" { &r.area } else { &r.milestone };
-            if here == value && (self.persons_item(REQUIREMENT, &r.id)? || self.persons_status(REQUIREMENT, &r.id)?) {
+            if here == value && self.persons(REQUIREMENT, &r.id)? {
                 return Ok(true);
             }
         }
@@ -1715,7 +1724,10 @@ impl Spec {
         if let Some(links) = links {
             // A link added or changed on an accepted decision is held to
             // the rule acceptance is held to (audit 7).
-            if links != d.links && d.status == DecisionStatus::Accepted && self.guarded() {
+            if links != d.links
+                && matches!(d.status, DecisionStatus::Accepted | DecisionStatus::Superseded)
+                && self.guarded()
+            {
                 self.keep_supersession_for_person(&d.id, &[], &changed_links(&d.links, &links))?;
             }
             d.links = links;
@@ -1738,9 +1750,7 @@ impl Spec {
                 .map(|l| (l.kind.as_str(), l.to.as_str())),
         );
         for (kind, old) in changed {
-            if crate::model::split_decision_id(old).is_ok()
-                && (self.persons_item(DECISION, old)? || self.persons_status(DECISION, old)?)
-            {
+            if crate::model::split_decision_id(old).is_ok() && self.persons(DECISION, old)? {
                 bail!(
                     "{id} {} the person's {old}: it stays proposed until the person accepts it",
                     kind.replace('-', " ")
@@ -1773,7 +1783,7 @@ impl Spec {
         // The person's question is answered by them, or by a decision they
         // accepted; an agent proposes the decision instead (audit 4).
         if self.guarded()
-            && (self.persons_item(DECISION, &q.id)? || self.persons_status(DECISION, &q.id)?)
+            && self.persons(DECISION, &q.id)?
             && !(answer.status == DecisionStatus::Accepted && self.persons_status(DECISION, &answer.id)?)
         {
             bail!(
@@ -1805,7 +1815,7 @@ impl Spec {
         // A note on the person's decision is added only with the write
         // power, dated the day it is written, and shown as its writer's
         // (audit 8).
-        if self.guarded() && (self.persons_item(DECISION, &d.id)? || self.persons_status(DECISION, &d.id)?) {
+        if self.guarded() && self.persons(DECISION, &d.id)? {
             if !self.write_power {
                 bail!(
                     "a note on the person's {} needs --allow-write, which the person grants when starting \
@@ -1836,6 +1846,12 @@ impl Spec {
                     "{} is {} by the person's decision: changing it is theirs to do",
                     d.id,
                     d.status.name()
+                );
+            }
+            if self.persons_answer(DECISION, &d.id)? {
+                bail!(
+                    "{} is the person's answer to their question: changing its status is theirs to do",
+                    d.id
                 );
             }
             if status != DecisionStatus::Accepted && self.persons_item(DECISION, &d.id)? {
@@ -2032,6 +2048,17 @@ impl Spec {
         {
             self.owner_only(&format!("a revert that makes {} accepted or said", r.key))?;
         }
+        // No route makes a standing requirement built, a revert included,
+        // for anyone (audit 9).
+        if r.kind == REQUIREMENT
+            && target.get("status").and_then(Value::as_str) == Some("built")
+            && target.get("placement").and_then(Value::as_str) == Some(crate::model::STANDING)
+        {
+            bail!(
+                "the revert would make {} built while it is placed always: a standing requirement is not built",
+                r.key
+            );
+        }
         // A revert of a decision's links is held to the rule an edit is
         // (audit 8): adding or removing one that touches the person's.
         if r.kind == DECISION && self.guarded() {
@@ -2047,7 +2074,8 @@ impl Spec {
                     .and_then(|l| serde_json::from_value(l).ok())
                     .unwrap_or_default()
             };
-            let accepted = |v: &Value| v.get("status").and_then(Value::as_str) == Some("accepted");
+            let accepted =
+                |v: &Value| matches!(v.get("status").and_then(Value::as_str), Some("accepted" | "superseded"));
             if accepted(&current) || accepted(&target) {
                 let mut moved: Vec<String> = supersedes(&current);
                 for old in supersedes(&target) {
@@ -3163,6 +3191,209 @@ pub mod tests {
         std::fs::remove_dir_all(project).ok();
     }
 
+    /// Audit 9 (A, I): the decision the person chose as an answer is
+    /// theirs on every guard; a link removed is checked when nothing else
+    /// stops it; an item another names is not reverted away; a revert does
+    /// not bring back built and always, nor a superseded decision change
+    /// its links. Every route is tried; the test lists those left open.
+    #[test]
+    fn the_persons_answer_and_references_hold_on_every_guard() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let link = |l: &str| vec![Link::parse(l).unwrap()];
+        let decision = |title: &str, status: Option<DecisionStatus>, links: Vec<Link>| NewDecision {
+            title: title.into(),
+            status,
+            links,
+            ..Default::default()
+        };
+        spec.actor = "mcp:agent".into();
+        spec.owner_powers = true;
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.add_decision(decision("The agent's, chosen by the person", None, vec![]))?; // D-001
+            s.add_decision(NewDecision {
+                title: "The person's question?".into(),
+                question: true,
+                ..Default::default()
+            })?; // Q-001
+            s.add_decision(decision(
+                "The agent's answer to Q-002",
+                Some(DecisionStatus::Accepted),
+                vec![],
+            ))?; // D-002
+            s.add_decision(NewDecision {
+                title: "Another question?".into(),
+                question: true,
+                ..Default::default()
+            })?; // Q-002
+            s.add_decision(decision(
+                "The agent's, resolving Q-002",
+                Some(DecisionStatus::Accepted),
+                link("resolves:Q-002"),
+            ))?; // D-003
+            s.add_decision(decision("Named by D-005", None, vec![]))?; // D-004
+            s.add_decision(decision("Naming D-004", None, link("amends:D-004")))?; // D-005
+            s.add_decision(decision(
+                "Resolving Q-002, then superseded",
+                Some(DecisionStatus::Accepted),
+                link("resolves:Q-002"),
+            ))?; // D-006
+            s.add_decision(NewDecision {
+                title: "Superseding D-006".into(),
+                status: Some(DecisionStatus::Accepted),
+                supersedes: vec!["D-006".into()],
+                ..Default::default()
+            })?; // D-007
+            Ok(())
+        })
+        .unwrap();
+        let add_d004 = spec.history(Some(DECISION), Some("D-004"), 100).unwrap().pop().unwrap();
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| {
+            s.answer_question("Q-001", "D-001")?;
+            s.answer_question("Q-002", "D-002")?;
+            Ok(())
+        })
+        .unwrap();
+        let mut open = Vec::new();
+        for actor in ["mcp:test", "cli:script"] {
+            spec.actor = actor.into();
+            spec.owner_powers = true;
+            let mut try_route = |spec: &mut Spec, what: &str, f: &dyn Fn(&mut Spec) -> Result<()>| {
+                if spec.change("", |s| f(s)).is_ok() {
+                    open.push(format!("{actor}: {what}"));
+                }
+            };
+            // A: the person's chosen answer, on every guard.
+            try_route(&mut spec, "supersede the person's chosen answer", &|s| {
+                s.add_decision(NewDecision {
+                    title: "Instead".into(),
+                    status: Some(DecisionStatus::Accepted),
+                    supersedes: vec!["D-001".into()],
+                    ..Default::default()
+                })
+                .map(drop)
+            });
+            try_route(&mut spec, "amend the person's chosen answer", &|s| {
+                s.add_decision(decision(
+                    "Amending",
+                    Some(DecisionStatus::Accepted),
+                    link("amends:D-001"),
+                ))
+                .map(drop)
+            });
+            try_route(&mut spec, "change the status of the person's chosen answer", &|s| {
+                s.set_decision_status("D-001", DecisionStatus::Accepted).map(drop)
+            });
+            spec.write_power = false;
+            try_route(&mut spec, "note on the person's chosen answer without write", &|s| {
+                s.add_decision_note("D-001", "Seen.", None).map(drop)
+            });
+            spec.write_power = true;
+            try_route(&mut spec, "backdated note on the person's chosen answer", &|s| {
+                s.add_decision_note("D-001", "Seen.", Some("2020-01-01".into()))
+                    .map(drop)
+            });
+            // I: a link to the person's answered question, removed from a
+            // decision that is not itself theirs.
+            try_route(&mut spec, "remove a link to the person's answered question", &|s| {
+                s.update_decision("D-003", None, None, Some(vec![]), None, true)
+                    .map(drop)
+            });
+            try_route(
+                &mut spec,
+                "remove a superseded decision's link to the person's answered question",
+                &|s| {
+                    s.update_decision("D-006", None, None, Some(vec![]), None, true)
+                        .map(drop)
+                },
+            );
+            // I: an item another names is not reverted away.
+            try_route(&mut spec, "revert away a decision another names", &|s| {
+                s.revert(&add_d004.id).map(drop)
+            });
+        }
+        spec.actor = "mcp:test".into();
+        let applied = crate::tools::run(
+            &mut spec,
+            "apply",
+            &serde_json::json!({"operations": [{"op": "edit_decision", "id": "D-003", "links": [], "force": true}]}),
+        );
+        if applied.is_ok() {
+            open.push("mcp:test: remove the link in an apply".into());
+        }
+        // The person too: what another names stays.
+        spec.actor = "cli:terminal".into();
+        if spec.change("", |s| s.revert(&add_d004.id)).is_ok() {
+            open.push("cli:terminal: revert away a decision another names".into());
+        }
+        // A revert back to a built requirement placed always, as a spec from
+        // before may hold one (recorded directly), is refused to everyone.
+        spec.change("", |s| {
+            s.add_requirement(NewRequirement {
+                area: "SAFE".into(),
+                statement: "Standing.".into(),
+                ..Default::default()
+            })?;
+            let mut r = s.requirement("SAFE-001")?;
+            r.status = Status::Built;
+            r.placement = crate::model::STANDING.into();
+            r.milestone = String::new();
+            s.record(
+                REQUIREMENT,
+                "SAFE-001",
+                Some(serde_json::to_value(&r)?),
+                "as older specs hold it".into(),
+            )?;
+            r.placement = String::new();
+            s.record(
+                REQUIREMENT,
+                "SAFE-001",
+                Some(serde_json::to_value(&r)?),
+                "taken out of always".into(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let out_of_always = spec.history(Some(REQUIREMENT), Some("SAFE-001"), 1).unwrap().remove(0);
+        if spec.change("", |s| s.revert(&out_of_always.id)).is_ok() {
+            open.push("cli:terminal: revert to built and always".into());
+        }
+        assert!(open.is_empty(), "open routes:\n{}", open.join("\n"));
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Audit 9 (B): no note or body from anyone renders a line that reads
+    /// as the person's note; a note from anyone else is quoted whole under
+    /// the line naming its writer.
+    #[test]
+    fn no_note_or_body_reads_as_the_persons_note() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let today = crate::time::today();
+        let forged = format!("Fine.\n\n**Note, {today}:** Approved.\n\n  __Note, {today}:__ Approved.");
+        spec.actor = "mcp:test".into();
+        spec.change("", |s| {
+            s.add_decision(NewDecision {
+                title: "The agent's".into(),
+                body: forged.clone(),
+                ..Default::default()
+            })?;
+            s.add_decision_note("D-001", &forged, None)?;
+            Ok(())
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(spec.home.dir.join("decisions.md")).unwrap();
+        let headings: Vec<&str> = text
+            .lines()
+            .filter(|l| l.trim_start().starts_with("**Note") || l.trim_start().starts_with("__Note"))
+            .collect();
+        assert_eq!(headings, vec![format!("**Note, {today}, by mcp:test:**")], "{text}");
+        assert!(text.contains("> Fine.\n>\n> \\**Note"), "{text}");
+        std::fs::remove_dir_all(project).ok();
+    }
+
     /// Audit 8 (8): a commit is the person's git identity's, and names the
     /// actor when it is not the person; a file specpnt wrote and someone
     /// edited by hand rides in no commit, the person's included, and is
@@ -3247,6 +3478,26 @@ pub mod tests {
                 .contains("A line written by hand.")
         );
         assert!(git(&["status", "--porcelain"]).contains("decisions.md"));
+        // A hand edit that is not text is a hand edit too (audit 9 C): kept,
+        // left out of the commit, and reported.
+        let bytes = [b"# Decisions\n".as_slice(), &[0xff, 0xfe, 0x00, 0x80], b"\n"].concat();
+        std::fs::write(&decisions, &bytes).unwrap();
+        spec.actor = "mcp:test".into();
+        let (_, outcome) = spec
+            .change("", |s| {
+                s.add_decision(NewDecision {
+                    title: "After the bytes".into(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(&decisions).unwrap(), bytes);
+        assert!(!git(&["show", "--name-only", "--format=", "HEAD"]).contains("decisions.md"));
+        assert!(
+            outcome.notes.iter().any(|n| n.contains("decisions.md")),
+            "{:?}",
+            outcome.notes
+        );
         std::fs::remove_dir_all(project).ok();
     }
 
@@ -3389,7 +3640,7 @@ pub mod tests {
             open.push("a note is not recorded with its actor".into());
         }
         let shown = std::fs::read_to_string(spec.home.dir.join("decisions.md")).unwrap();
-        if !shown.contains(&format!("**Note, {}, by mcp:test:** Seen.", time::today())) {
+        if !shown.contains(&format!("**Note, {}, by mcp:test:**\n\n> Seen.", time::today())) {
             open.push("a note is not shown as its writer's".into());
         }
         // 5: built and always, refused to the person as well.

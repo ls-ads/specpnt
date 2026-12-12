@@ -66,6 +66,55 @@ pub struct Report {
 /// FNV-1a over the text without carriage returns, so a checkout that
 /// turned line endings into CRLF does not look like an edit. Only for
 /// noticing edits; nothing depends on it being hard to forge.
+/// What is in a file specpnt writes. One that cannot be read as text was
+/// put there by hand: it is never taken for absent (audit 9 C).
+pub enum OnDisk {
+    Absent,
+    Text(String),
+    NotText,
+}
+
+pub fn on_disk(path: &Path) -> Result<OnDisk> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(String::from_utf8(bytes).map_or(OnDisk::NotText, OnDisk::Text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(OnDisk::Absent),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// The note marker escaped at the start of any line of text written into
+/// a decision, so a body or note cannot hold a line that renders as a
+/// note's heading (audit 9 B).
+fn unmarked(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let rest = line.trim_start();
+            if rest.starts_with("**Note") || rest.starts_with("__Note") {
+                format!("{}\\{}", &line[..line.len() - rest.len()], rest)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Every line of text in a block quote, blank lines included, so the quote
+/// is never left before the text ends.
+fn quoted(text: &str) -> String {
+    unmarked(text)
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                ">".to_string()
+            } else {
+                format!("> {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn hash(text: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in text.bytes().filter(|&b| b != b'\r') {
@@ -337,16 +386,24 @@ fn decisions(s: &Snapshot) -> String {
         }
         text.push('\n');
         if !d.body.is_empty() {
-            let _ = write!(text, "\n{}\n", d.body);
+            let _ = write!(text, "\n{}\n", unmarked(&d.body));
         }
         for note in &d.notes {
-            // A note from anyone but the person says whose it is (audit 8).
-            let by = if note.actor.is_empty() {
-                String::new()
+            if note.actor.is_empty() {
+                let _ = write!(text, "\n**Note, {}:** {}\n", note.date, unmarked(&note.text));
             } else {
-                format!(", by {}", note.actor)
-            };
-            let _ = write!(text, "\n**Note, {}{by}:** {}\n", note.date, note.text);
+                // A note from anyone but the person says whose it is (audit
+                // 8), and its whole text is quoted under that line, so no
+                // blank line in it can start what reads as the person's
+                // note (audit 9 B).
+                let _ = write!(
+                    text,
+                    "\n**Note, {}, by {}:**\n\n{}\n",
+                    note.date,
+                    note.actor,
+                    quoted(&note.text)
+                );
+            }
         }
     }
     text.push_str(&closing(s.document(DECISIONS)));
@@ -423,22 +480,22 @@ pub fn write(home: &Home, files: &BTreeMap<String, String>, take_over: bool, for
     for (path, content) in files {
         let full = home.dir.join(path);
         let wanted = hash(content);
-        let on_disk = fs::read_to_string(&full).ok();
         let written_before = manifest.files.get(path);
-        match (&on_disk, written_before) {
-            (Some(text), _) if hash(text) == wanted => {}
-            (None, _) => write_file(&full, content, &mut report, path)?,
-            (Some(text), Some(previous)) if hash(text) == *previous || force => {
+        match (on_disk(&full)?, written_before) {
+            (OnDisk::Text(text), _) if hash(&text) == wanted => {}
+            (OnDisk::Absent, _) => write_file(&full, content, &mut report, path)?,
+            (OnDisk::Text(text), Some(previous)) if hash(&text) == *previous => {
                 write_file(&full, content, &mut report, path)?
             }
-            (Some(_), Some(previous)) => {
+            (_, Some(_)) if force => write_file(&full, content, &mut report, path)?,
+            (_, Some(previous)) => {
                 report.kept_edited.push(path.clone());
                 // Keep remembering what specpnt last wrote, so the edit stays visible.
                 next.files.insert(path.clone(), previous.clone());
                 continue;
             }
-            (Some(_), None) if take_over || force => write_file(&full, content, &mut report, path)?,
-            (Some(_), None) => {
+            (_, None) if take_over || force => write_file(&full, content, &mut report, path)?,
+            (_, None) => {
                 report.kept_unowned.push(path.clone());
                 continue;
             }
@@ -450,15 +507,21 @@ pub fn write(home: &Home, files: &BTreeMap<String, String>, take_over: bool, for
             continue;
         }
         let full = home.dir.join(path);
-        match fs::read_to_string(&full) {
-            Ok(text) if hash(&text) == *previous || force => {
+        match on_disk(&full)? {
+            OnDisk::Text(text) if hash(&text) == *previous => {
                 fs::remove_file(&full)?;
                 remove_empty_parents(&home.dir, &full);
                 report.removed.push(path.clone());
                 next.removed.push(path.clone());
             }
-            Ok(_) => report.kept_edited.push(path.clone()),
-            Err(_) => next.removed.push(path.clone()),
+            OnDisk::Text(_) | OnDisk::NotText if force => {
+                fs::remove_file(&full)?;
+                remove_empty_parents(&home.dir, &full);
+                report.removed.push(path.clone());
+                next.removed.push(path.clone());
+            }
+            OnDisk::Text(_) | OnDisk::NotText => report.kept_edited.push(path.clone()),
+            OnDisk::Absent => next.removed.push(path.clone()),
         }
     }
     manifest

@@ -1298,7 +1298,10 @@ mod tests {
         let decisions = std::fs::read_to_string(project.join("spec/decisions.md")).unwrap();
         // Not the person's: the note says whose it is (audit 8).
         assert!(
-            decisions.contains(&format!("**Note, 2026-12-11, by {}:** Scope narrowed.", spec.actor)),
+            decisions.contains(&format!(
+                "**Note, 2026-12-11, by {}:**\n\n> Scope narrowed.",
+                spec.actor
+            )),
             "{decisions}"
         );
         std::fs::remove_dir_all(project).ok();

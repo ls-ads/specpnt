@@ -7,6 +7,13 @@ Visible in the spec's git history:
 - Commits stay under the person's git identity. When the change was made by
   anyone but the person (an agent over MCP, or a script), the commit message
   ends with a `Specpnt-Actor:` trailer naming who made it.
+- In `decisions.md`, a note written by anyone but the person is shown as
+  "**Note, DATE, by ACTOR:**" with its whole text quoted below it, and a line
+  in a decision's text or note that begins like a note's heading is escaped.
+  Notes written before this change carry no writer and are shown as the
+  person's: specpnt does not guess who wrote them.
+- A file specpnt wrote that can no longer be read as text counts as edited
+  by hand: it is kept, not rewritten, and left out of commits.
 - A file specpnt wrote and someone then edited by hand is left out of every
   commit specpnt makes, the person's included, and reported as kept: bring
   the edit in with specpnt and run `specpnt render --force`, or commit the
