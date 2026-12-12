@@ -272,8 +272,11 @@ enum RequirementCommand {
         #[arg(long)]
         status: Option<String>,
         /// The owner said this in their own words.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_said")]
         said: bool,
+        /// Not the owner's own words (the default).
+        #[arg(long)]
+        no_said: bool,
         #[arg(long)]
         note: Option<String>,
         #[arg(long)]
@@ -750,6 +753,7 @@ fn run(args: Args) -> Result<ExitCode> {
                     milestone,
                     status,
                     said,
+                    no_said,
                     note,
                     reason,
                     detail,
@@ -769,7 +773,7 @@ fn run(args: Args) -> Result<ExitCode> {
                         ("priority", s(priority.clone())),
                         ("milestone", s(milestone.clone())),
                         ("status", s(status.clone())),
-                        ("said", said.then_some(json!(true))),
+                        ("said", (*said || *no_said).then_some(json!(*said))),
                         ("note", s(note.clone())),
                         ("reason", s(reason.clone())),
                         ("detail", s(detail.clone())),
@@ -1260,8 +1264,14 @@ fn typed_name(name: &str, what: &str, command: &str) -> Result<()> {
         bail!("`{command}` asks for the project's name typed on a terminal: run it in one");
     }
     eprint!("Type the project's name ({name}) to {what}: ");
+    read_typed_name(name, io::stdin().lock())
+}
+
+/// The line typed after the prompt must be the project's name. Apart from
+/// the terminal check so a test can type into it.
+fn read_typed_name(name: &str, mut input: impl io::BufRead) -> Result<()> {
     let mut typed = String::new();
-    io::stdin().read_line(&mut typed)?;
+    input.read_line(&mut typed)?;
     if typed.trim() != name {
         bail!("left as it was: what was typed is not `{name}`");
     }
@@ -1869,5 +1879,19 @@ fn print_value(name: &str, value: &Value) {
         if let Some(next) = value["next_cursor"].as_str() {
             eprintln!("note: more follow: --cursor {next}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_typed_name;
+
+    /// SAFE-005, SAFE-009: the name typed must be the project's own.
+    #[test]
+    fn only_the_projects_name_typed_goes_ahead() {
+        let refused = read_typed_name("demo", "demi\n".as_bytes()).unwrap_err();
+        assert!(refused.to_string().contains("left as it was"), "{refused}");
+        assert!(read_typed_name("demo", "".as_bytes()).is_err(), "nothing typed");
+        read_typed_name("demo", "demo\r\n".as_bytes()).unwrap();
     }
 }

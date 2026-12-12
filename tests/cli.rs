@@ -498,3 +498,465 @@ fn only_a_terminal_marks_revisions_as_agent_work() {
     let tools = String::from_utf8_lossy(&mcp.stdout);
     assert!(!tools.contains("author"), "no MCP tool for it");
 }
+
+/// The binary run with stdin not a terminal, whatever its exit.
+fn run(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(dir)
+        .env_remove("SPECPNT_SPEC")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// `specpnt mcp` with these arguments and environment, sent one JSON-RPC
+/// request per line; its output once stdin closes.
+fn serve(dir: &Path, args: &[&str], env: &[(&str, &Path)], requests: &[serde_json::Value]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_specpnt"));
+    command
+        .current_dir(dir)
+        .env_remove("SPECPNT_SPEC")
+        .arg("mcp")
+        .args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = String::new();
+    for request in requests {
+        input.push_str(&request.to_string());
+        input.push('\n');
+    }
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn replies(output: &std::process::Output) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn call(id: u64, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                       "params": {"name": name, "arguments": arguments}})
+}
+
+/// Allow these powers for the spec in `project`, in the per-user config
+/// that SPECPNT_TEST_OS_HOME points at (as `config set` would write it).
+fn allow(config: &Path, project: &Path, powers: &str) {
+    let dir = config.join("specpnt");
+    fs::create_dir_all(&dir).unwrap();
+    let spec = fs::canonicalize(project.join("spec")).unwrap();
+    let spec = spec.to_string_lossy().replace('\\', "/");
+    let spec = spec.strip_prefix("//?/").unwrap_or(&spec).to_string();
+    fs::write(dir.join("allow.ini"), format!("[{spec}]\nallow = {powers}\n")).unwrap();
+}
+
+/// The keys of an object, sorted.
+fn keys(value: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+/// CORE-002: the CLI and MCP refuse the same invalid change in the same words.
+#[test]
+fn one_invalid_change_is_refused_alike_by_the_cli_and_mcp() {
+    let root = Folder::new("refused");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    let cli = run(&root.0, &["req", "add", "NOPE", "One."]);
+    assert_eq!(cli.status.code(), Some(1));
+    let cli = String::from_utf8_lossy(&cli.stderr);
+    let cli = cli.trim().strip_prefix("specpnt: ").unwrap();
+    let output = serve(
+        &root.0,
+        &[],
+        &[],
+        &[call(
+            1,
+            "add_requirement",
+            serde_json::json!({"area": "NOPE", "statement": "One."}),
+        )],
+    );
+    let reply = &replies(&output)[0]["result"];
+    assert_eq!(reply["isError"], true);
+    assert_eq!(reply["content"][0]["text"].as_str().unwrap(), cli);
+    assert!(cli.contains("NOPE"), "{cli}");
+}
+
+/// CORE-004: a requirement is edited, marked built with a note, found by
+/// search, and a revision of it reverted, all from the CLI.
+#[test]
+fn a_requirement_is_edited_built_found_and_reverted_from_the_cli() {
+    let root = Folder::new("manage");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    specpnt(&root.0, &["area", "add", "CORE", "--title", "the core"]);
+    specpnt(&root.0, &["req", "add", "CORE", "First one."]);
+
+    let edited = specpnt(&root.0, &["req", "edit", "CORE-001", "--statement", "First, edited."]);
+    assert!(
+        edited.contains("CORE-001") && edited.contains("First, edited."),
+        "{edited}"
+    );
+    specpnt(&root.0, &["accept", "CORE-001"]);
+    let built = specpnt(&root.0, &["build", "CORE-001", "--note", "tests/proof.rs"]);
+    assert!(built.contains("built"), "{built}");
+    let shown: serde_json::Value = serde_json::from_str(&specpnt(&root.0, &["show", "CORE-001", "--json"])).unwrap();
+    assert_eq!(shown["status"], "built");
+    assert_eq!(shown["note"], "tests/proof.rs");
+    assert_eq!(shown["statement"], "First, edited.");
+
+    let found = specpnt(&root.0, &["search", "edited"]);
+    assert!(found.contains("CORE-001"), "{found}");
+    assert!(!specpnt(&root.0, &["search", "nowhere-to-be-found"]).contains("CORE-001"));
+
+    // Undo, newest first: the mark, the acceptance, then the edit.
+    let log: serde_json::Value = serde_json::from_str(&specpnt(&root.0, &["log", "CORE-001", "--json"])).unwrap();
+    let revision = |message: &str| {
+        log["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["message"].as_str().unwrap().starts_with(message))
+            .unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let show =
+        || -> serde_json::Value { serde_json::from_str(&specpnt(&root.0, &["show", "CORE-001", "--json"])).unwrap() };
+    specpnt(&root.0, &["revert", &revision("mark built")]);
+    assert_eq!(show()["status"], "accepted");
+    assert!(show()["note"].is_null());
+    specpnt(&root.0, &["revert", &revision("accept")]);
+    assert_eq!(show()["status"], "proposed");
+    specpnt(&root.0, &["revert", &revision("edit")]);
+    assert_eq!(show()["statement"], "First one.");
+}
+
+/// CORE-015, MCP-001: `specpnt tools --json` lists exactly what tools/list
+/// lists over stdio.
+#[test]
+fn the_cli_lists_the_same_tools_as_tools_list() {
+    let root = Folder::new("tools");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    let cli: serde_json::Value = serde_json::from_str(&specpnt(&root.0, &["tools", "--json"])).unwrap();
+    let output = serve(
+        &root.0,
+        &[],
+        &[],
+        &[serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})],
+    );
+    let listed = &replies(&output)[0]["result"]["tools"];
+    assert!(listed.as_array().unwrap().len() > 30);
+    assert_eq!(&cli["tools"], listed);
+}
+
+/// CORE-016: bodies come from --body-file, positions from --position, the
+/// owner's words are --said/--no-said, and no operation keeps the old verbs.
+#[test]
+fn the_cli_and_mcp_use_the_shared_verbs_and_flags() {
+    let root = Folder::new("verbs");
+    for (command, flags) in [
+        (&["decision", "add", "--help"][..], &["--body-file"][..]),
+        (&["decision", "edit", "--help"], &["--body-file"]),
+        (&["milestone", "set", "--help"], &["--body-file", "--position"]),
+        (&["document", "set", "--help"], &["--body-file", "--position"]),
+        (&["area", "add", "--help"], &["--position"]),
+        (&["req", "add", "--help"], &["--said", "--no-said"]),
+        (&["req", "edit", "--help"], &["--said", "--no-said"]),
+    ] {
+        let help = specpnt(&root.0, command);
+        for flag in flags {
+            assert!(help.contains(flag), "{command:?} has no {flag}\n{help}");
+        }
+    }
+    let tools: serde_json::Value = serde_json::from_str(&specpnt(&root.0, &["tools", "--json"])).unwrap();
+    for tool in tools["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        assert!(
+            !["update_", "get_", "delete_", "write_"]
+                .iter()
+                .any(|old| name.starts_with(old))
+                && name != "history",
+            "{name} keeps an old verb"
+        );
+    }
+    for old in ["update", "get", "delete", "write", "history"] {
+        assert!(!run(&root.0, &[old, "--help"]).status.success(), "`specpnt {old}`");
+    }
+}
+
+/// CORE-018: under --json a write prints one JSON value and nothing else;
+/// a failure exits 1 with one `specpnt: ` line on stderr.
+#[test]
+fn json_output_is_one_value_and_a_failure_one_line() {
+    let root = Folder::new("json");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    specpnt(&root.0, &["area", "add", "CORE", "--title", "the core"]);
+    let added = run(&root.0, &["req", "add", "CORE", "One.", "--json"]);
+    assert!(added.status.success());
+    let stdout = String::from_utf8_lossy(&added.stdout);
+    assert_eq!(stdout.trim().lines().count(), 1, "{stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["result"]["id"], "CORE-001");
+    // The text form's notes about files written are not on stdout here.
+    assert!(!stdout.contains("wrote "), "{stdout}");
+
+    let failed = run(&root.0, &["show", "NOPE-001"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(stderr.trim_end().lines().count(), 1, "{stderr}");
+    assert!(stderr.starts_with("specpnt: "), "{stderr}");
+}
+
+/// CORE-019: `specpnt log` shows revision times as YYYY-MM-DD HH:MM:SS.
+#[test]
+fn the_log_shows_times_to_the_second() {
+    let root = Folder::new("times");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    let log = specpnt(&root.0, &["log"]);
+    let first = log.lines().next().unwrap();
+    let stamp: Vec<char> = first.chars().take(19).collect();
+    for (i, c) in stamp.iter().enumerate() {
+        let ok = match i {
+            4 | 7 => *c == '-',
+            10 => *c == ' ',
+            13 | 16 => *c == ':',
+            _ => c.is_ascii_digit(),
+        };
+        assert!(ok, "{first}");
+    }
+    assert_eq!(first.chars().nth(19), Some(' '), "{first}");
+}
+
+/// MCP-004: an allowance alone grants nothing, and --allow-write without
+/// its allowance keeps the server from starting.
+#[test]
+fn an_allowance_without_the_launch_flag_grants_nothing() {
+    let root = Folder::new("allowance");
+    let project = root.0.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let config = root.0.join("config");
+    specpnt(&project, &["init", "--name", "demo"]);
+    allow(&config, &project, "content");
+    let env = [("SPECPNT_TEST_OS_HOME", config.as_path())];
+    let show = [call(1, "show", serde_json::json!({"key": "README"}))];
+
+    let unflagged = serve(&project, &[], &env, &show);
+    assert!(unflagged.status.success());
+    let reply = &replies(&unflagged)[0]["result"];
+    assert_eq!(reply["isError"], true);
+    assert!(
+        reply["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("--allow-content"),
+        "{reply}"
+    );
+
+    let write = serve(&project, &["--allow-write"], &env, &show);
+    assert!(!write.status.success());
+    assert!(write.stdout.is_empty());
+    let error = String::from_utf8_lossy(&write.stderr);
+    assert!(
+        error.contains("--allow-write") && error.contains("specpnt config set"),
+        "{error}"
+    );
+
+    // With both halves for write too, it starts.
+    allow(&config, &project, "content,write");
+    let both = serve(&project, &["--allow-write"], &env, &show);
+    assert!(both.status.success(), "{}", String::from_utf8_lossy(&both.stderr));
+}
+
+/// MCP-009: on a git-backed spec an add over the CLI's --json and over MCP
+/// report the same keys, with the files written and the commit.
+#[test]
+fn an_add_reports_the_same_keys_on_both_faces() {
+    let root = Folder::new("schema");
+    let project = root.0.join("project");
+    let spec = project.join("spec");
+    fs::create_dir_all(&spec).unwrap();
+    git(&spec, &["init", "-q", "-b", "main"]);
+    identity(&spec);
+    specpnt(&project, &["init", "--name", "demo"]);
+    specpnt(&project, &["area", "add", "CORE", "--title", "the core"]);
+    let config = root.0.join("config");
+    allow(&config, &project, "content");
+
+    let cli: serde_json::Value =
+        serde_json::from_str(&specpnt(&project, &["req", "add", "CORE", "One.", "--json"])).unwrap();
+    let output = serve(
+        &project,
+        &["--allow-content"],
+        &[("SPECPNT_TEST_OS_HOME", config.as_path())],
+        &[call(
+            1,
+            "add_requirement",
+            serde_json::json!({"area": "CORE", "statement": "Two."}),
+        )],
+    );
+    let reply = &replies(&output)[0]["result"];
+    assert_eq!(reply["isError"], false, "{reply}");
+    let mcp: serde_json::Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+
+    assert_eq!(keys(&cli), keys(&mcp));
+    assert_eq!(keys(&cli["result"]), keys(&mcp["result"]));
+    assert_eq!(keys(&cli["changed"]), keys(&mcp["changed"]));
+    for value in [&cli, &mcp] {
+        let changed = &value["changed"];
+        assert!(!changed["files"]["written"].as_array().unwrap().is_empty(), "{value}");
+        assert!(!changed["commit"].as_str().unwrap().is_empty(), "{value}");
+    }
+}
+
+/// SAFE-005: rebuild is no operation on the table, so never on MCP.
+#[test]
+fn rebuild_is_no_tool() {
+    let root = Folder::new("norebuild");
+    let tools: serde_json::Value = serde_json::from_str(&specpnt(&root.0, &["tools", "--json"])).unwrap();
+    for tool in tools["tools"].as_array().unwrap() {
+        assert!(!tool["name"].as_str().unwrap().contains("rebuild"), "{tool}");
+    }
+}
+
+/// SAFE-007: a CLI write whose stdin is no terminal is recorded as cli:script.
+#[test]
+fn a_write_from_a_script_is_recorded_as_a_script() {
+    let root = Folder::new("script");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    let added = run(&root.0, &["area", "add", "CORE", "--title", "the core"]);
+    assert!(added.status.success());
+    let log = specpnt(&root.0, &["log", "CORE"]);
+    assert!(log.contains("cli:script"), "{log}");
+    assert!(!log.contains("cli:terminal"), "{log}");
+}
+
+/// SAFE-009: marking revisions as agent work from a script is refused,
+/// saying it needs a terminal, and nothing is recorded.
+#[test]
+fn marking_revisions_from_a_script_is_refused_saying_why() {
+    let root = Folder::new("authorscript");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    let before = specpnt(&root.0, &["log"]);
+    let done = run(&root.0, &["author", "set", "--from", "cli", "--to", "cli:script"]);
+    assert_eq!(done.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&done.stderr);
+    assert!(error.contains("typed on a terminal"), "{error}");
+    assert_eq!(specpnt(&root.0, &["log"]), before);
+}
+
+/// Run specpnt with a commit identity in the environment, since a fresh
+/// spec repository has none of its own.
+fn specpnt_committing(dir: &Path, args: &[&str], path: Option<&std::ffi::OsStr>) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_specpnt"));
+    command
+        .current_dir(dir)
+        .env_remove("SPECPNT_SPEC")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .args(args)
+        .stdin(std::process::Stdio::null());
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "specpnt {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+/// GIT-001: `init --git` in a project makes spec/ its own git repository
+/// with a commit, ignored by the project's repository.
+#[test]
+fn init_makes_the_spec_a_git_repository_the_project_ignores() {
+    let root = Folder::new("initgit");
+    git(&root.0, &["init", "-q"]);
+    specpnt_committing(&root.0, &["init", "--name", "demo", "--git"], None);
+    let spec = root.0.join("spec");
+    assert!(spec.join(".git").exists());
+    assert!(!git(&spec, &["log", "--format=%H"]).trim().is_empty());
+    let ignore = fs::read_to_string(root.0.join(".gitignore")).unwrap();
+    assert!(ignore.lines().any(|l| l.trim() == "/spec/"), "{ignore}");
+    assert!(!git(&root.0, &["status", "--porcelain"]).contains("spec/"));
+}
+
+/// GIT-001: `install git` adds git to a spec made without it.
+#[test]
+fn install_git_makes_an_existing_spec_a_git_repository() {
+    let root = Folder::new("installgit");
+    git(&root.0, &["init", "-q"]);
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    let spec = root.0.join("spec");
+    assert!(!spec.join(".git").exists());
+    specpnt_committing(&root.0, &["install", "git"], None);
+    assert!(spec.join(".git").exists());
+    assert!(!git(&spec, &["log", "--format=%H"]).trim().is_empty());
+    let ignore = fs::read_to_string(root.0.join(".gitignore")).unwrap();
+    assert!(ignore.lines().any(|l| l.trim() == "/spec/"), "{ignore}");
+}
+
+/// GIT-001: `init --create-remote` asks gh for a private repository and
+/// uses it as the spec's remote. A stand-in gh, built here so it runs as a
+/// program on every OS, records what it was asked.
+#[test]
+fn init_asks_gh_for_a_private_remote() {
+    let root = Folder::new("gh");
+    let bin = root.0.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let source = bin.join("gh.rs");
+    fs::write(
+        &source,
+        r#"fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let log = std::env::current_exe().unwrap().with_file_name("gh-args.txt");
+    std::fs::write(log, args.join("\n")).unwrap();
+    println!("https://github.com/owner/demo-spec");
+}
+"#,
+    )
+    .unwrap();
+    let rustc = Path::new(env!("CARGO")).with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    let built = Command::new(&rustc)
+        .arg(&source)
+        .arg("-o")
+        .arg(bin.join(format!("gh{}", std::env::consts::EXE_SUFFIX)))
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let mut path = vec![bin.clone()];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    let path = std::env::join_paths(path).unwrap();
+
+    let project = root.0.join("project");
+    fs::create_dir_all(&project).unwrap();
+    git(&project, &["init", "-q"]);
+    specpnt_committing(
+        &project,
+        &["init", "--name", "demo", "--create-remote", "owner/demo-spec"],
+        Some(&path),
+    );
+    let asked = fs::read_to_string(bin.join("gh-args.txt")).unwrap();
+    let asked: Vec<&str> = asked.lines().collect();
+    assert_eq!(&asked[..3], ["repo", "create", "owner/demo-spec"], "{asked:?}");
+    assert!(asked.contains(&"--private"), "{asked:?}");
+    assert!(!asked.contains(&"--public"), "{asked:?}");
+    let remote = git(&project.join("spec"), &["remote", "get-url", "origin"]);
+    assert_eq!(remote.trim(), "https://github.com/owner/demo-spec.git");
+}
