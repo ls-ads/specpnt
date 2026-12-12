@@ -446,6 +446,7 @@ const NOT_CONTENT: &[&str] = &[
     "proposed",
     "accepted",
     "built",
+    "standing",
     "open",
     "superseded",
     "answered",
@@ -1339,6 +1340,146 @@ mod tests {
         assert_eq!(off["result"]["auto_commit"], false);
         assert!(run(&mut spec, "set_settings", &json!({"auto_commit": "maybe"})).is_err());
         assert!(run(&mut spec, "nope", &json!({})).is_err());
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// CORE-001: what is read is the database, not the rendered files.
+    #[test]
+    fn a_hand_edit_to_a_rendered_file_is_not_read_back() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        run(&mut spec, "add_area", &json!({"code": "SAFE", "title": "safety"})).unwrap();
+        run(
+            &mut spec,
+            "add_requirement",
+            &json!({"area": "SAFE", "statement": "Kept as written."}),
+        )
+        .unwrap();
+        let file = project.join("spec/requirements/safe.md");
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains("Kept as written."), "{written}");
+        std::fs::write(&file, written.replace("Kept as written.", "Changed by hand.")).unwrap();
+        let shown = run(&mut spec, "show", &json!({"key": "SAFE-001"})).unwrap();
+        assert_eq!(shown["statement"], "Kept as written.");
+        assert!(!shown.to_string().contains("Changed by hand"), "{shown}");
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// CORE-006: an argument a tool does not take is refused by name, even
+    /// when everything it needs is there.
+    #[test]
+    fn an_unknown_argument_is_refused_by_name() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let error = run(
+            &mut spec,
+            "add_area",
+            &json!({"code": "SAFE", "title": "safety", "colour": "red"}),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("takes no `colour`"), "{error:#}");
+        assert!(spec.area("SAFE").is_err(), "nothing was added");
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// CORE-019: revision times in JSON are RFC 3339 in UTC.
+    #[test]
+    fn the_log_gives_times_in_rfc_3339() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        run(&mut spec, "add_area", &json!({"code": "SAFE", "title": "safety"})).unwrap();
+        let log = run(&mut spec, "log", &json!({})).unwrap();
+        let items = log["items"].as_array().unwrap();
+        assert!(!items.is_empty(), "{log}");
+        for item in items {
+            let time = item["time"].as_str().unwrap();
+            let shape: String = time.chars().map(|c| if c.is_ascii_digit() { 'N' } else { c }).collect();
+            assert_eq!(shape, "NNNN-NN-NNTNN:NN:NNZ", "{time}");
+        }
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// CORE-020: a setting the spec does not have is refused.
+    #[test]
+    fn an_unknown_setting_is_refused() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let error = run(&mut spec, "set_settings", &json!({"colour": "red"})).unwrap_err();
+        assert!(format!("{error:#}").contains("takes no `colour`"), "{error:#}");
+        let settings = std::fs::read_to_string(spec.home.settings_path()).unwrap_or_default();
+        assert!(!settings.contains("colour"), "{settings}");
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// CORE-025: over the tool face, a standing requirement is left out of
+    /// the open list, shown among the accepted, and counted as standing.
+    #[test]
+    fn the_tool_face_keeps_standing_requirements_out_of_open_work() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        run(&mut spec, "add_area", &json!({"code": "SAFE", "title": "safety"})).unwrap();
+        run(
+            &mut spec,
+            "add_requirement",
+            &json!({"area": "SAFE", "statement": "Always so.", "status": "accepted", "placement": "always"}),
+        )
+        .unwrap();
+        run(
+            &mut spec,
+            "add_requirement",
+            &json!({"area": "SAFE", "statement": "To do.", "status": "accepted"}),
+        )
+        .unwrap();
+        let ids = |value: &Value| -> Vec<String> {
+            value["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let open = run(&mut spec, "list_requirements", &json!({"open": true})).unwrap();
+        assert_eq!(ids(&open), ["SAFE-002"]);
+        let accepted = run(&mut spec, "list_requirements", &json!({"status": "accepted"})).unwrap();
+        assert_eq!(ids(&accepted), ["SAFE-001", "SAFE-002"]);
+        let status = run(&mut spec, "status", &json!({})).unwrap();
+        assert_eq!(status["requirements"]["standing"], 1, "{status}");
+        assert_eq!(status["requirements"]["accepted"], 2, "{status}");
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// MCP-008: every paged operation answers an object with `items` and
+    /// `next_cursor`, the cursor given while more remain.
+    #[test]
+    fn every_paged_operation_answers_items_and_a_cursor() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        for (code, title) in [("SAFE", "Rule safety"), ("NAV", "Rule keys")] {
+            run(&mut spec, "add_area", &json!({"code": code, "title": title})).unwrap();
+            run(
+                &mut spec,
+                "add_requirement",
+                &json!({"area": code, "statement": "A rule."}),
+            )
+            .unwrap();
+        }
+        for id in ["M0", "M1"] {
+            run(&mut spec, "set_milestone", &json!({"id": id, "title": "Rule step"})).unwrap();
+        }
+        for title in ["Rule one", "Rule two"] {
+            run(&mut spec, "add_decision", &json!({"title": title})).unwrap();
+        }
+        // The documents a new spec starts with are enough to page.
+        for name in PAGED {
+            let mut args = json!({"limit": 1});
+            if *name == "search" {
+                args["query"] = json!("rule");
+            }
+            let page = run(&mut spec, name, &args).unwrap();
+            assert!(page.is_object(), "{name}: {page}");
+            assert_eq!(page["items"].as_array().unwrap().len(), 1, "{name}: {page}");
+            assert!(page["next_cursor"].is_string(), "{name}: {page}");
+        }
         std::fs::remove_dir_all(project).ok();
     }
 }

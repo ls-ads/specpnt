@@ -431,4 +431,232 @@ mod tests {
         assert!(!call(&mut owner, "accept", json!({"ids": "SAFE-001"})).1);
         std::fs::remove_dir_all(project).ok();
     }
+
+    fn all_powers() -> Powers {
+        Powers {
+            content: true,
+            write: true,
+            accept: true,
+            push: true,
+        }
+    }
+
+    /// A spec folder that is its own git repository, with an identity so
+    /// commits work.
+    fn git_spec(project: &std::path::Path) -> Spec {
+        let dir = project.join("spec");
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::git::init(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        };
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let (spec, _) = Spec::init(
+            project,
+            crate::spec::InitOptions {
+                name: Some("demo".into()),
+                owner: None,
+                folder: "spec".into(),
+                git: true,
+                remote: None,
+                create_remote: None,
+            },
+        )
+        .unwrap();
+        spec
+    }
+
+    /// MCP-002: each power gates its own calls, and adding a decision or a
+    /// note needs none.
+    #[test]
+    fn each_power_gates_its_own_calls() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        spec.change("", |s| s.add_area("SAFE", "safety", "", None)).unwrap();
+        let mut server = Server::new(spec, Powers::default());
+        let (text, failed) = call(
+            &mut server,
+            "add_requirement",
+            json!({"area": "SAFE", "statement": "Keep it."}),
+        );
+        assert!(!failed, "{text}");
+        let revision = server.spec.as_ref().unwrap().history(None, None, 1).unwrap()[0]
+            .id
+            .clone();
+        for (name, arguments) in [
+            ("edit_requirement", json!({"id": "SAFE-001", "why": "because"})),
+            ("remove_document", json!({"slug": "vision"})),
+            ("revert", json!({"revision": revision})),
+            (
+                "apply",
+                json!({"operations": [{"op": "add_area", "code": "NAV", "title": "keys"}]}),
+            ),
+        ] {
+            let (text, failed) = call(&mut server, name, arguments);
+            assert!(failed && text.contains("--allow-write"), "{name}: {text}");
+        }
+        let (text, failed) = call(&mut server, "add_decision", json!({"title": "Use SQLite"}));
+        assert!(!failed, "{text}");
+        let added: Value = serde_json::from_str(&text).unwrap();
+        let id = added["result"]["id"].as_str().unwrap().to_string();
+        let (text, failed) = call(&mut server, "add_note", json!({"id": id, "text": "Later."}));
+        assert!(!failed, "{text}");
+        // Writing does not bring pushing with it.
+        let mut writer = Server::new(
+            server.spec.unwrap(),
+            Powers {
+                write: true,
+                ..Powers::default()
+            },
+        );
+        let (text, failed) = call(&mut writer, "sync", json!({"push": true}));
+        assert!(failed && text.contains("--allow-push"), "{text}");
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// MCP-003: without the content power, the reads that answer anyway
+    /// carry ids, statuses, counts and levels, and none of the owner's text.
+    #[test]
+    fn without_content_no_owner_text_comes_back() {
+        const SECRET: &str = "Quokkaword";
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        spec.change(&format!("{SECRET} message"), |s| {
+            s.set_project(Some(format!("{SECRET} project")), None)?;
+            s.add_area("SAFE", &format!("{SECRET} title"), &format!("{SECRET} about"), None)?;
+            s.add_requirement(crate::spec::NewRequirement {
+                area: "SAFE".into(),
+                statement: format!("{SECRET} statement, as SAFE-099 says."),
+                why: format!("{SECRET} why"),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        let mut server = Server::new(spec, Powers::default());
+        let mut answers = Vec::new();
+        for name in ["log", "check", "status", "list_areas"] {
+            let (text, failed) = call(&mut server, name, json!({}));
+            assert!(!failed, "{name}: {text}");
+            assert!(!text.contains(SECRET), "{name}: {text}");
+            answers.push(serde_json::from_str::<Value>(&text).unwrap());
+        }
+        let [log, check, status, areas] = &answers[..] else {
+            unreachable!()
+        };
+        let revision = &log["items"][0];
+        assert!(
+            revision["revision"].is_string() && revision["time"].is_string(),
+            "{log}"
+        );
+        assert!(revision["key"].is_string(), "{log}");
+        let findings = check["findings"].as_array().unwrap();
+        assert!(findings.iter().all(|f| f["level"].is_string()), "{check}");
+        assert!(findings.iter().any(|f| f["key"] == "SAFE-001"), "{check}");
+        assert_eq!(status["requirements"]["proposed"], 1, "{status}");
+        assert_eq!(status["requirements"]["standing"], 0, "{status}");
+        assert_eq!(areas["items"][0]["code"], "SAFE", "{areas}");
+        assert_eq!(areas["items"][0]["counts"]["proposed"], 1, "{areas}");
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// MCP-006: the manifest is the same whatever was granted, and the
+    /// hints say what each tool does.
+    #[test]
+    fn the_manifest_is_fixed_and_its_hints_are_right() {
+        let project = temp_project();
+        let none = Server::new(new_spec(&project), Powers::default());
+        let all = Server::new(new_spec(&project), all_powers());
+        assert_eq!(none.tools(), all.tools());
+        assert_eq!(none.tools().len(), tools::TOOLS.len());
+        let hints = |name: &str| {
+            let tools = none.tools();
+            tools.iter().find(|t| t["name"] == name).unwrap()["annotations"].clone()
+        };
+        for read in ["show", "status", "list_requirements", "log", "export"] {
+            assert_eq!(hints(read)["readOnlyHint"], true, "{read}");
+            assert_eq!(hints(read)["destructiveHint"], false, "{read}");
+            assert_eq!(hints(read)["openWorldHint"], false, "{read}");
+        }
+        assert_eq!(hints("remove_document")["destructiveHint"], true);
+        assert_eq!(hints("remove_document")["readOnlyHint"], false);
+        assert_eq!(hints("add_requirement")["idempotentHint"], false);
+        assert_eq!(hints("add_requirement")["destructiveHint"], false);
+        assert_eq!(hints("add_decision")["idempotentHint"], false);
+        assert_eq!(hints("edit_area")["idempotentHint"], true);
+        assert_eq!(hints("sync")["openWorldHint"], true);
+        assert_eq!(hints("sync")["readOnlyHint"], false);
+        assert_eq!(hints("add_area")["openWorldHint"], false);
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// MCP-011: a refusal for a missing power is one sentence naming the
+    /// flag and `specpnt config set`.
+    #[test]
+    fn a_refusal_for_a_missing_power_is_one_sentence() {
+        let project = temp_project();
+        let mut server = Server::new(new_spec(&project), Powers::default());
+        for (name, arguments, flag) in [
+            ("show", json!({"key": "vision"}), "--allow-content"),
+            ("add_area", json!({"code": "NAV", "title": "keys"}), "--allow-write"),
+            ("accept", json!({"ids": "SAFE-001"}), "--allow-accept"),
+        ] {
+            let (text, failed) = call(&mut server, name, arguments);
+            assert!(failed, "{name}: {text}");
+            assert!(text.contains(flag) && text.contains("`specpnt config set`"), "{text}");
+            let sentences = text.trim_end_matches('.').matches(". ").count();
+            assert_eq!(sentences, 0, "one sentence: {text}");
+            assert!(!text.contains('\n'), "{text}");
+        }
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// MCP-012: a git failure says what git could not do and where the
+    /// person sees why, and none of git's own words.
+    #[test]
+    fn a_git_failure_says_where_to_look_and_not_what_git_said() {
+        let project = temp_project();
+        let spec = git_spec(&project);
+        let missing = project.join("no-such-remote.git");
+        let added = std::process::Command::new("git")
+            .arg("-C")
+            .arg(project.join("spec"))
+            .args(["remote", "add", "origin"])
+            .arg(&missing)
+            .status()
+            .unwrap();
+        assert!(added.success());
+        let mut server = Server::new(spec, all_powers());
+        let (text, failed) = call(&mut server, "sync", json!({"push": true}));
+        assert!(failed, "{text}");
+        assert!(text.contains("git could not push the spec"), "{text}");
+        assert!(text.contains("`specpnt sync`") && text.contains("terminal"), "{text}");
+        // git's own words name the remote's path and say fatal or error.
+        assert!(!text.contains("no-such-remote"), "{text}");
+        assert!(!text.to_lowercase().contains("fatal"), "{text}");
+        assert!(!text.contains("repository"), "{text}");
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// MCP-014: with no spec, every tool is listed, `status` answers the
+    /// sentence and every other tool fails with it.
+    #[test]
+    fn without_a_spec_every_tool_is_listed_and_points_to_init() {
+        let sentence = "there is no spec here: run `specpnt init` in the project folder";
+        let mut server = Server::without_spec(sentence.into());
+        let full: Vec<Value> = tools::TOOLS.iter().map(tools::manifest).collect();
+        assert_eq!(server.tools(), full);
+        for tool in tools::TOOLS {
+            let (text, failed) = call(&mut server, tool.name, json!({}));
+            assert_eq!(text, sentence, "{}", tool.name);
+            assert_eq!(failed, tool.name != "status", "{}", tool.name);
+        }
+    }
 }
