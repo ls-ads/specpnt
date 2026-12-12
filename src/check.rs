@@ -265,6 +265,121 @@ mod tests {
     use super::*;
     use crate::spec::{NewRequirement, tests::*};
 
+    /// CORE-008, CORE-009, CORE-011, CORE-023 and SAFE-004: every standing
+    /// slot and a phase are places check does not warn about; an unstated
+    /// priority is not counted among a done milestone's musts; every kind
+    /// of link is taken and a link to a missing requirement is reported;
+    /// the README's own text follows its read order; the owner's verbatim
+    /// words are kept apart and not marked paraphrased.
+    #[test]
+    fn placements_priorities_links_and_words_are_kept_as_given() {
+        use crate::model::{Link, MilestoneStatus, Priority, Status};
+        use crate::spec::{DocumentEdit, MilestoneEdit, NewDecision};
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let placed = |placement: &str| NewRequirement {
+            area: "SAFE".into(),
+            statement: format!("Placed {placement}."),
+            placement: placement.into(),
+            ..Default::default()
+        };
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            for placement in ["always", "per target", "after the last milestone", "between M0 and M1"] {
+                s.add_requirement(placed(placement))?;
+            }
+            s.set_milestone(
+                "M0",
+                MilestoneEdit {
+                    title: Some("First".into()),
+                    status: Some(MilestoneStatus::Done),
+                    ..Default::default()
+                },
+            )?;
+            s.add_requirement(NewRequirement {
+                area: "SAFE".into(),
+                statement: "A must, not built.".into(),
+                milestone: "M0".into(),
+                priority: Some(Priority::Must),
+                ..Default::default()
+            })?;
+            s.add_requirement(NewRequirement {
+                area: "SAFE".into(),
+                statement: "Unstated, not built.".into(),
+                milestone: "M0".into(),
+                words: "Say it like this.".into(),
+                ..Default::default()
+            })?;
+            s.add_decision(NewDecision {
+                title: "Every link".into(),
+                links: [
+                    "amends:D-001",
+                    "extends:D-001",
+                    "resolves:D-001",
+                    "satisfies:SAFE-099",
+                    "partly-supersedes:D-001",
+                ]
+                .iter()
+                .map(|l| Link::parse(l))
+                .collect::<anyhow::Result<_>>()?,
+                ..Default::default()
+            })?;
+            s.write_document(
+                crate::model::README,
+                DocumentEdit {
+                    after: Some("Our own closing words.".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let found: Vec<String> = check(&spec)
+            .unwrap()
+            .iter()
+            .map(|f| format!("{} {}", f.key, f.message))
+            .collect();
+        for id in ["SAFE-001", "SAFE-002", "SAFE-003", "SAFE-004"] {
+            assert!(
+                !found.iter().any(|f| f.starts_with(id) && f.contains("no milestone")),
+                "{found:?}"
+            );
+        }
+        assert!(
+            found
+                .iter()
+                .any(|f| f == "M0 is done, but these musts are not built: SAFE-005"),
+            "{found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|f| f == "D-001 satisfies SAFE-099, which does not exist"),
+            "{found:?}"
+        );
+        let decision = spec.decision("D-001").unwrap();
+        let kinds: Vec<&str> = decision.links.iter().map(|l| l.kind.as_str()).collect();
+        assert_eq!(kinds, crate::model::LINK_KINDS);
+        assert_eq!(spec.requirement("SAFE-006").unwrap().priority, Priority::Unstated);
+        assert_eq!(spec.requirement("SAFE-006").unwrap().status, Status::Proposed);
+        let readme = std::fs::read_to_string(spec.home.dir.join("README.md")).unwrap();
+        let order = readme.find("## Read order").unwrap();
+        let own = readme.find("Our own closing words.").unwrap();
+        assert!(
+            order < own && readme.trim_end().ends_with("Our own closing words."),
+            "{readme}"
+        );
+        let safe = std::fs::read_to_string(spec.home.dir.join("requirements/safe.md")).unwrap();
+        assert!(
+            safe.contains("In the owner's words") && !safe.contains("(paraphrased)"),
+            "{safe}"
+        );
+        assert!(safe.contains("Say it like this."), "{safe}");
+        assert!(!spec.requirement("SAFE-006").unwrap().paraphrased);
+        std::fs::remove_dir_all(project).ok();
+    }
+
     /// A standing requirement (accepted, placed "always") is not open work,
     /// is counted apart, and check names it so it is judged each milestone.
     #[test]

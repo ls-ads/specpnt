@@ -2593,6 +2593,206 @@ pub mod tests {
         std::fs::remove_dir_all(project).ok();
     }
 
+    /// VER-003: a revert is a revision of its own, the one it undoes stays
+    /// in the history, and a revert needs the power its result needs.
+    #[test]
+    fn a_revert_is_a_new_revision_and_needs_the_power_its_result_needs() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        spec.actor = "mcp:agent".into();
+        spec.owner_powers = true;
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.add_requirement(NewRequirement {
+                area: "SAFE".into(),
+                statement: "The agent's.".into(),
+                ..Default::default()
+            })?;
+            s.set_status("SAFE-001", Status::Accepted, None, None)?;
+            s.update_requirement(
+                "SAFE-001",
+                RequirementEdit {
+                    note: Some("A note.".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+        })
+        .unwrap();
+        let before = spec.history(Some(REQUIREMENT), Some("SAFE-001"), 100).unwrap();
+        let noted = before[0].clone();
+        let (undone, _) = spec.change("", |s| s.revert(&noted.id)).unwrap();
+        assert_eq!(undone.id, noted.id);
+        let after = spec.history(Some(REQUIREMENT), Some("SAFE-001"), 100).unwrap();
+        assert_eq!(after.len(), before.len() + 1);
+        assert!(after.iter().any(|r| r.id == noted.id), "the undone revision stays");
+        assert!(after[0].message.starts_with("revert"), "{}", after[0].message);
+        assert_eq!(after[0].after, noted.before);
+        assert!(spec.requirement("SAFE-001").unwrap().note.is_empty());
+        // Dropped with every power; undoing that drop makes it accepted
+        // again, which an agent without the accept power may not do.
+        spec.change("", |s| {
+            s.set_status("SAFE-001", Status::Dropped, None, Some("No.".into()))
+        })
+        .unwrap();
+        let drop = spec.history(Some(REQUIREMENT), Some("SAFE-001"), 1).unwrap().remove(0);
+        spec.owner_powers = false;
+        let refused = spec.change("", |s| s.revert(&drop.id)).unwrap_err();
+        assert!(format!("{refused:#}").contains("accepted"), "{refused:#}");
+        spec.owner_powers = true;
+        spec.change("", |s| s.revert(&drop.id)).unwrap();
+        assert_eq!(spec.requirement("SAFE-001").unwrap().status, Status::Accepted);
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// SAFE-006, SAFE-010, SAFE-011 and SAFE-012: the routes the earlier
+    /// tests left out. A reason the person wrote is added to; their
+    /// document is not removed; a decision they superseded, a question
+    /// they answered and a requirement they built stay theirs; an agent may
+    /// answer their question with a decision they accepted; the viewer is
+    /// the person; and a marking an agent altered is ignored and reported.
+    #[test]
+    fn the_persons_work_stays_theirs_on_the_remaining_routes() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let req = |statement: &str| NewRequirement {
+            area: "SAFE".into(),
+            statement: statement.into(),
+            ..Default::default()
+        };
+        // Something the person did early, for the marking at the end.
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| s.add_area("OLD", "early", "", None)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let cut = crate::time::now_ms();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        spec.actor = "mcp:agent".into();
+        spec.owner_powers = true;
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.add_requirement(req("The agent's, built by the person."))?;
+            s.add_decision(NewDecision {
+                title: "The agent's decision".into(),
+                ..Default::default()
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| {
+            s.set_status("SAFE-001", Status::Accepted, None, None)?;
+            s.set_status("SAFE-001", Status::Built, Some("Seen.".into()), None)?;
+            s.add_requirement(req("The person's, dropped."))?;
+            s.set_status("SAFE-002", Status::Dropped, None, Some("Not now.".into()))?;
+            s.add_requirement(req("The person's, for the viewer."))?;
+            s.add_decision(NewDecision {
+                title: "Instead".into(),
+                status: Some(DecisionStatus::Accepted),
+                supersedes: vec!["D-001".into()],
+                ..Default::default()
+            })?;
+            s.add_decision(NewDecision {
+                title: "The person's question?".into(),
+                question: true,
+                ..Default::default()
+            })?;
+            s.add_decision(NewDecision {
+                title: "Another question?".into(),
+                question: true,
+                ..Default::default()
+            })?;
+            s.answer_question("Q-001", "D-002")?;
+            s.write_document(
+                "notes",
+                DocumentEdit {
+                    title: Some("Notes".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        spec.actor = "mcp:test".into();
+        let refused = |spec: &mut Spec, what: &str, f: &dyn Fn(&mut Spec) -> Result<()>| {
+            assert!(spec.change("", |s| f(s)).is_err(), "{what}");
+        };
+        refused(&mut spec, "move the person's build back", &|s| {
+            s.set_status("SAFE-001", Status::Accepted, None, None).map(drop)
+        });
+        refused(&mut spec, "edit what the person superseded", &|s| {
+            s.update_decision("D-001", Some("Rewritten.".into()), None, None, None, true)
+                .map(drop)
+        });
+        refused(&mut spec, "edit the question the person answered", &|s| {
+            s.update_decision("Q-001", Some("Rewritten?".into()), None, None, None, true)
+                .map(drop)
+        });
+        refused(&mut spec, "remove the person's document", &|s| {
+            s.delete_document("notes")
+        });
+        // Dropping again adds to the person's reason, never replaces it.
+        spec.change("", |s| {
+            s.set_status("SAFE-002", Status::Dropped, None, Some("Agreed.".into()))
+        })
+        .unwrap();
+        assert_eq!(spec.requirement("SAFE-002").unwrap().reason, "Not now.\nAgreed.");
+        // The person's question answered by a decision the person accepted.
+        spec.change("", |s| s.answer_question("Q-002", "D-002")).unwrap();
+        // The viewer is the person.
+        spec.actor = "tui".into();
+        spec.change("", |s| {
+            s.update_requirement(
+                "SAFE-003",
+                RequirementEdit {
+                    statement: Some("Reworded in the viewer.".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+        })
+        .unwrap();
+        // A real marking, then one revision of it by an agent: ignored, and
+        // check reports it.
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| s.set_author("cli:terminal", "cli:script", cut))
+            .unwrap();
+        assert!(spec.forged_markings().unwrap().is_empty());
+        spec.actor = "mcp:test".into();
+        spec.change("", |s| {
+            s.store.put(
+                "mcp:test",
+                ATTRIBUTION,
+                "A-001",
+                Some(json!({"from": "cli:terminal", "to": "cli:script", "before_ms": i64::MAX})),
+                "widened",
+                "",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(spec.forged_markings().unwrap(), ["A-001"]);
+        refused(&mut spec, "a widened marking frees nothing", &|s| {
+            s.update_requirement(
+                "SAFE-003",
+                RequirementEdit {
+                    statement: Some("The agent's now.".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .map(drop)
+        });
+        let found = crate::check::check(&spec).unwrap();
+        assert!(
+            found
+                .iter()
+                .any(|f| f.key == "A-001" && f.level == "error" && f.message.contains("revert it")),
+            "{found:?}"
+        );
+        std::fs::remove_dir_all(project).ok();
+    }
+
     /// Audit 3 (6): git's own words never reach an agent in a result's notes.
     #[test]
     fn a_failed_commit_tells_an_agent_no_git_output() {

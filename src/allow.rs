@@ -44,7 +44,13 @@ pub fn dir() -> Result<PathBuf> {
     if let Some(home) = std::env::var_os("SPECPNT_TEST_OS_HOME") {
         return Ok(PathBuf::from(home).join("specpnt"));
     }
-    match os::config_base() {
+    from_answer(os::config_base())
+}
+
+/// The allowance folder from the operating system's answer: refused,
+/// saying why, when there is no answer or it is not absolute.
+fn from_answer(answer: Result<PathBuf, String>) -> Result<PathBuf> {
+    match answer {
         Ok(base) if base.is_absolute() => Ok(base.join("specpnt")),
         Ok(base) => bail!(
             "the per-user config folder the operating system reported, `{}`, is not absolute, so no agent \
@@ -52,6 +58,16 @@ pub fn dir() -> Result<PathBuf> {
             base.display()
         ),
         Err(why) => bail!("cannot find the per-user config folder ({why}), so no agent allowance is honoured"),
+    }
+}
+
+/// The folder the operating system named, if it exists: a folder that
+/// does not is no answer to trust (convention A12).
+fn existing(path: PathBuf, what: &str) -> Result<PathBuf, String> {
+    if path.is_dir() {
+        Ok(path)
+    } else {
+        Err(format!("{what} `{}` does not exist", path.display()))
     }
 }
 
@@ -81,26 +97,27 @@ mod os {
         if !output.status.success() {
             return Err("reg.exe found no AppData shell folder".into());
         }
+        from_reg(&output.stdout)
+    }
+
+    /// The AppData folder in what reg.exe printed.
+    pub fn from_reg(stdout: &[u8]) -> Result<PathBuf, String> {
         // reg.exe writes in the console's code page, not UTF-8. Rather than
         // guess it and perhaps resolve a different folder, a path with
         // other than ASCII in it fails closed (convention A12).
-        if !output.stdout.is_ascii() {
+        if !stdout.is_ascii() {
             return Err(
                 "reg.exe gave a path with characters other than ASCII, which specpnt cannot read surely".into(),
             );
         }
-        let value = String::from_utf8_lossy(&output.stdout)
+        let value = String::from_utf8_lossy(stdout)
             .lines()
             .find_map(|line| line.trim().split_once("REG_SZ").map(|(_, v)| v.trim().to_string()))
             .ok_or("reg.exe gave no AppData value")?;
         if value.is_empty() || value.contains('%') {
             return Err(format!("the AppData shell folder is `{value}`, not an expanded path"));
         }
-        let path = PathBuf::from(value);
-        if !path.is_dir() {
-            return Err(format!("the AppData shell folder `{}` does not exist", path.display()));
-        }
-        Ok(path)
+        super::existing(PathBuf::from(value), "the AppData shell folder")
     }
 }
 
@@ -129,13 +146,12 @@ mod os {
                 && output.status.success()
                 && let Some(home) = home_in(&String::from_utf8_lossy(&output.stdout), &uid)
             {
-                return Ok(home.join(".config"));
+                return Ok(super::existing(home, "the home folder")?.join(".config"));
             }
         }
         let passwd = fs::read_to_string("/etc/passwd").map_err(|e| format!("cannot read /etc/passwd: {e}"))?;
-        home_in(&passwd, &uid)
-            .map(|home| home.join(".config"))
-            .ok_or_else(|| format!("neither getent nor /etc/passwd knows user {uid}"))
+        let home = home_in(&passwd, &uid).ok_or_else(|| format!("neither getent nor /etc/passwd knows user {uid}"))?;
+        Ok(super::existing(home, "the home folder")?.join(".config"))
     }
 }
 
@@ -171,7 +187,7 @@ mod os {
         )?;
         let home = home.split_once(':').map(|(_, h)| h.trim()).unwrap_or_default();
         if home.starts_with('/') {
-            Ok(PathBuf::from(home).join("Library/Application Support"))
+            Ok(super::existing(PathBuf::from(home), "the home folder")?.join("Library/Application Support"))
         } else {
             Err(format!("dscl gave no home for {name}"))
         }
@@ -208,8 +224,11 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 pub fn load() -> Result<Vec<Entry>> {
-    let path = path()?;
-    let text = match fs::read_to_string(&path) {
+    load_from(&path()?)
+}
+
+fn load_from(path: &Path) -> Result<Vec<Entry>> {
+    let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
@@ -267,7 +286,10 @@ fn section_target(section: &str) -> Result<String, String> {
 }
 
 pub fn write(entries: &[Entry]) -> Result<()> {
-    let path = path()?;
+    write_to(&path()?, entries)
+}
+
+fn write_to(path: &Path, entries: &[Entry]) -> Result<()> {
     fs::create_dir_all(path.parent().context("no folder")?)?;
     let mut text = String::from(
         "# Specs on which an agent's granted powers take effect. Changed with\n\
@@ -276,7 +298,7 @@ pub fn write(entries: &[Entry]) -> Result<()> {
     for e in entries {
         text.push_str(&format!("\n[spec {}]\nallow = {}\n", e.spec, e.allow.join(" ")));
     }
-    fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))
+    fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
 }
 
 pub fn find<'a>(entries: &'a [Entry], spec: &Path) -> Option<&'a Entry> {
@@ -302,12 +324,16 @@ pub fn missing(spec: &Path, granted: &[&str]) -> Result<Vec<String>> {
 
 /// Set the powers allowed for a spec: the list given is the whole allowance.
 pub fn set(spec: &Path, allow: &[String]) -> Result<Entry> {
+    set_in(&path()?, spec, allow)
+}
+
+fn set_in(file: &Path, spec: &Path, allow: &[String]) -> Result<Entry> {
     for power in allow {
         if !POWERS.contains(&power.as_str()) {
             bail!("`{power}` is not a power: {}", POWERS.join(", "));
         }
     }
-    let mut entries = load()?;
+    let mut entries = load_from(file)?;
     let key = key(spec);
     let entry = match entries.iter_mut().find(|e| same(&e.spec, &key)) {
         Some(entry) => entry,
@@ -326,7 +352,7 @@ pub fn set(spec: &Path, allow: &[String]) -> Result<Entry> {
         }
     }
     let entry = entry.clone();
-    write(&entries)?;
+    write_to(file, &entries)?;
     Ok(entry)
 }
 
@@ -367,5 +393,67 @@ mod tests {
         assert!(parse("[folder /q/files]\nallow = content\n").is_err());
         assert!(parse("allow = content\n").is_err());
         assert!(parse("[x]\ncolour = red\n").is_err());
+    }
+
+    /// CORE-024: the list given is the whole allowance, push included;
+    /// none clears it; the file names each spec in a `[spec FOLDER]`.
+    #[test]
+    fn setting_powers_replaces_the_list_and_none_clears_it() {
+        let home = crate::spec::tests::temp_project();
+        let file = home.join("allow.ini");
+        let spec = home.join("spec");
+        fs::create_dir_all(&spec).unwrap();
+        let powers = |list: &[&str]| list.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        set_in(&file, &spec, &powers(&["content", "write", "push"])).unwrap();
+        let entries = load_from(&file).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].allow, ["content", "write", "push"]);
+        set_in(&file, &spec, &powers(&["accept"])).unwrap();
+        assert_eq!(load_from(&file).unwrap()[0].allow, ["accept"]);
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains(&format!("[spec {}]", key(&spec))), "{text}");
+        set_in(&file, &spec, &[]).unwrap();
+        assert!(load_from(&file).unwrap()[0].allow.is_empty());
+        assert!(set_in(&file, &spec, &powers(&["everything"])).is_err());
+        fs::remove_dir_all(home).ok();
+    }
+
+    /// SAFE-008: no answer, an answer that is not absolute, and a folder
+    /// that does not exist are each refused, saying why.
+    #[test]
+    fn an_unusable_answer_from_the_os_is_refused_saying_why() {
+        let why = |answer: Result<PathBuf, String>| format!("{:#}", from_answer(answer).unwrap_err());
+        assert!(why(Err("no account".into())).contains("cannot find the per-user config folder (no account)"));
+        assert!(why(Ok(PathBuf::from("relative/config"))).contains("is not absolute"));
+        let gone = std::env::temp_dir().join("specpnt-no-such-folder-here");
+        assert!(
+            existing(gone, "the home folder")
+                .unwrap_err()
+                .contains("does not exist")
+        );
+        assert!(existing(std::env::temp_dir(), "the home folder").is_ok());
+    }
+
+    /// SAFE-008: on Windows, reg.exe's answer with other than ASCII in it,
+    /// an unexpanded one, and one naming no folder are each refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_registry_answer_specpnt_cannot_read_surely_is_refused() {
+        let line = |value: &str| format!("\r\n    AppData    REG_SZ    {value}\r\n").into_bytes();
+        let mut accented = line("C:\\Users\\x\\AppData\\Roaming");
+        accented.extend_from_slice("\u{e9}".as_bytes());
+        assert!(super::os::from_reg(&accented).unwrap_err().contains("other than ASCII"));
+        assert!(
+            super::os::from_reg(&line("%USERPROFILE%\\AppData"))
+                .unwrap_err()
+                .contains("not an expanded path")
+        );
+        assert!(
+            super::os::from_reg(&line("C:\\specpnt-no-such-folder"))
+                .unwrap_err()
+                .contains("does not exist")
+        );
+        let real = std::env::temp_dir();
+        assert_eq!(super::os::from_reg(&line(&real.to_string_lossy())).unwrap(), real);
     }
 }

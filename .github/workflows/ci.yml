@@ -55,3 +55,22 @@ jobs:
         run: cargo build --release --locked
       - name: Smoke check release binary
         run: ./${{ matrix.binary }} --version
+      # SAFE-008: only a debug build reads the test config home. The same
+      # planted allowance lets the debug binary start with a power and is
+      # ignored by the release binary.
+      - name: A release binary ignores the test config home
+        shell: bash
+        run: |
+          release="$PWD/${{ matrix.binary }}"
+          debug="$PWD/target/debug/${release##*/}"
+          home="$RUNNER_TEMP/decoy-home"; project="$RUNNER_TEMP/decoy-project"
+          mkdir -p "$home/specpnt" "$project"
+          (cd "$project" && "$release" init --name demo >/dev/null)
+          folder=$(cd "$project/spec" && { pwd -W 2>/dev/null || pwd -P; })
+          printf '[spec %s]\nallow = content\n' "$folder" > "$home/specpnt/allow.ini"
+          cd "$project"
+          SPECPNT_TEST_OS_HOME="$home" "$debug" mcp --allow-content < /dev/null
+          if SPECPNT_TEST_OS_HOME="$home" "$release" mcp --allow-content < /dev/null; then
+            echo "the release binary honoured the test config home"
+            exit 1
+          fi
