@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+Visible in the spec's git history:
+
+- Commits stay under the person's git identity. When the change was made by
+  anyone but the person (an agent over MCP, or a script), the commit message
+  ends with a `Specpnt-Actor:` trailer naming who made it.
+- A file specpnt wrote and someone then edited by hand is left out of every
+  commit specpnt makes, the person's included, and reported as kept: bring
+  the edit in with specpnt and run `specpnt render --force`, or commit the
+  file by hand.
+
 Changes that can refuse, or say, what an earlier build did not:
 
 - On Linux and macOS, the per-user allowance is honoured only when the home

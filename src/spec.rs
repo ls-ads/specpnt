@@ -572,8 +572,8 @@ impl Spec {
         }
         for path in &outcome.files.kept_edited {
             outcome.notes.push(format!(
-                "{path} was edited by hand since specpnt wrote it, so specpnt left it: bring the edit in with \
-                 specpnt, then `specpnt render --force`"
+                "{path} was edited by hand since specpnt wrote it, so specpnt left it out of the file and the \
+                 commit: bring the edit in with specpnt, then `specpnt render --force`, or commit it by hand"
             ));
         }
         Ok(())
@@ -637,9 +637,26 @@ impl Spec {
         .map(PathBuf::from)
         .collect();
         let manifest = render::Manifest::load(&self.home)?;
-        paths.extend(manifest.files.keys().map(PathBuf::from));
+        let edited = self.edited_by_hand()?;
+        paths.extend(manifest.files.keys().filter(|p| !edited.contains(p)).map(PathBuf::from));
         paths.extend(manifest.removed.iter().map(PathBuf::from));
         Ok(paths)
+    }
+
+    /// Files specpnt wrote that were edited by hand since: no commit of
+    /// specpnt's takes them, the person's included, so a hand edit never
+    /// rides in under a spec change's message (audit 8). They are reported
+    /// as kept.
+    pub fn edited_by_hand(&self) -> Result<Vec<String>> {
+        let manifest = render::Manifest::load(&self.home)?;
+        Ok(manifest
+            .files
+            .iter()
+            .filter(|(path, written)| {
+                fs::read_to_string(self.home.dir.join(path)).is_ok_and(|text| render::hash(&text) != **written)
+            })
+            .map(|(path, _)| path.clone())
+            .collect())
     }
 
     /// Commit the files specpnt owns, if any changed.
@@ -650,7 +667,14 @@ impl Spec {
                 self.home.dir.display()
             );
         }
-        git::commit(&self.home.dir, &self.owned_paths()?, message)
+        // Committed under the person's git identity, whoever made the change:
+        // when it is not the person, a trailer says who did (audit 8).
+        let message = if self.is_person() {
+            message.to_string()
+        } else {
+            format!("{}\n\nSpecpnt-Actor: {}", message.trim_end(), self.actor)
+        };
+        git::commit(&self.home.dir, &self.owned_paths()?, &message)
     }
 
     /// Files in the spec folder that specpnt did not write.
@@ -3136,6 +3160,93 @@ pub mod tests {
         spec.actor = "cli:terminal".into();
         spec.change("", |s| s.set_decision_status(&proposal.id, DecisionStatus::Accepted))
             .unwrap();
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Audit 8 (8): a commit is the person's git identity's, and names the
+    /// actor when it is not the person; a file specpnt wrote and someone
+    /// edited by hand rides in no commit, the person's included, and is
+    /// reported as kept.
+    #[test]
+    fn commits_name_the_actor_and_leave_hand_edits_out() {
+        let project = temp_project();
+        let dir = project.join("spec");
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::git::init(&dir).unwrap();
+        let git = |args: &[&str]| -> String {
+            let output = crate::git::sandbox::command("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let (mut spec, _) = Spec::init(
+            &project,
+            InitOptions {
+                name: Some("demo".into()),
+                owner: None,
+                folder: "spec".into(),
+                git: true,
+                remote: None,
+                create_remote: None,
+            },
+        )
+        .unwrap();
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| s.add_area("SAFE", "safety", "", None)).unwrap();
+        assert!(!git(&["log", "-1", "--format=%B"]).contains("Specpnt-Actor"));
+        // The person edits a file specpnt wrote, by hand.
+        let decisions = dir.join("decisions.md");
+        let mut text = std::fs::read_to_string(&decisions).unwrap();
+        text.push_str("\nA line written by hand.\n");
+        std::fs::write(&decisions, &text).unwrap();
+        for actor in ["mcp:test", "cli:script", "cli:terminal"] {
+            spec.actor = actor.into();
+            let (_, outcome) = spec
+                .change("", |s| {
+                    s.add_decision(NewDecision {
+                        title: format!("By {actor}"),
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+            let message = git(&["log", "-1", "--format=%B"]);
+            let trailer = format!("Specpnt-Actor: {actor}");
+            assert_eq!(
+                message.contains(&trailer),
+                actor != "cli:terminal",
+                "{actor}: {message}"
+            );
+            assert_eq!(git(&["log", "-1", "--format=%an"]), "Test", "{actor}");
+            let committed = git(&["show", "--name-only", "--format=", "HEAD"]);
+            assert!(!committed.contains("decisions.md"), "{actor}: {committed}");
+            assert!(committed.contains("journal.jsonl"), "{actor}: {committed}");
+            assert!(
+                outcome
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("decisions.md") && n.contains("commit it by hand")),
+                "{actor}: {:?}",
+                outcome.notes
+            );
+        }
+        // The hand edit is still there, uncommitted.
+        assert!(
+            std::fs::read_to_string(&decisions)
+                .unwrap()
+                .contains("A line written by hand.")
+        );
+        assert!(git(&["status", "--porcelain"]).contains("decisions.md"));
         std::fs::remove_dir_all(project).ok();
     }
 

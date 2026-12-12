@@ -1183,7 +1183,19 @@ pub fn run(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                     None
                 };
                 let pushed = if push { Some(git::push(&spec.home.dir)?) } else { None };
-                json!({"result": {"pushed": pushed.is_some()}, "changed": {"files": files, "commit": commit}})
+                // What was edited by hand is kept out of the file and the commit (audit 8).
+                let notes: Vec<String> = spec
+                    .edited_by_hand()?
+                    .iter()
+                    .map(|path| {
+                        format!(
+                            "{path} was edited by hand since specpnt wrote it, so specpnt left it out of the \
+                             commit: bring the edit in with specpnt, then `specpnt render --force`, or commit it by hand"
+                        )
+                    })
+                    .collect();
+                json!({"result": {"pushed": pushed.is_some()}, "changed": {"files": files, "commit": commit},
+                       "notes": notes})
             }
             "set_settings" => {
                 // How the person's history is kept is theirs to set (audit 8).
