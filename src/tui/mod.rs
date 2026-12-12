@@ -345,27 +345,10 @@ pub fn run(spec: &mut Spec) -> Result<()> {
         app.warn(problem);
     }
     let mut terminal = ratatui::init();
-    // Two cheap counters say when to read again (convention 11.5): the
-    // database's last sequence number, which moves when anything writes it,
-    // and the journal file's size and time, which move when a `git pull`
-    // brings in revisions. The journal is read only when they change.
-    let journal = spec.home.journal_path();
-    let stamp = |path: &std::path::Path| std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
-    let mut journal_seen = stamp(&journal);
+    let mut journal_seen = journal_stamp(spec);
     let result = (|| -> Result<()> {
         loop {
-            let now = stamp(&journal);
-            if now != journal_seen {
-                journal_seen = now;
-                match spec.refresh() {
-                    Ok(0) => {}
-                    Ok(n) => app.tell(format!("took in {n} revisions from the journal")),
-                    Err(error) => app.warn(format!("{error:#}")),
-                }
-            }
-            if spec.store.last_seq()? != app.seq {
-                app.reload(spec)?;
-            }
+            follow(&mut app, spec, &mut journal_seen)?;
             if std::mem::take(&mut app.redraw) {
                 terminal.clear()?;
             }
@@ -373,7 +356,7 @@ pub fn run(spec: &mut Spec) -> Result<()> {
             if let Some(edit) = app.pending.take() {
                 ratatui::restore();
                 let message = std::mem::take(&mut app.message);
-                let result = run_edit(spec, &edit, &message);
+                let result = run_edit(spec, &edit, &message, &mut |text| editor::edit(text, ".md"));
                 terminal = ratatui::init();
                 match result {
                     Ok(Some(text)) => app.tell(text),
@@ -397,6 +380,36 @@ pub fn run(spec: &mut Spec) -> Result<()> {
     })();
     ratatui::restore();
     result
+}
+
+/// The journal file's size and time: one of the two cheap counters below.
+type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+fn journal_stamp(spec: &Spec) -> Stamp {
+    std::fs::metadata(spec.home.journal_path())
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+
+/// Take in what changed elsewhere since the last look. Two cheap counters
+/// say when to read again (convention 11.5): the database's last sequence
+/// number, which moves when anything writes it, and the journal file's size
+/// and time, which move when a `git pull` brings in revisions. The journal
+/// is read only when they change.
+fn follow(app: &mut App, spec: &mut Spec, journal_seen: &mut Stamp) -> Result<()> {
+    let now = journal_stamp(spec);
+    if now != *journal_seen {
+        *journal_seen = now;
+        match spec.refresh() {
+            Ok(0) => {}
+            Ok(n) => app.tell(format!("took in {n} revisions from the journal")),
+            Err(error) => app.warn(format!("{error:#}")),
+        }
+    }
+    if spec.store.last_seq()? != app.seq {
+        app.reload(spec)?;
+    }
+    Ok(())
 }
 
 /// Run a tool as a change by the person at the viewer, and say what came of it.
@@ -795,8 +808,14 @@ fn changed(args: &mut Map<String, Value>, key: &str, before: &str, after: Option
 /// A form's short fields or its sections, in order.
 type Fields = Vec<(&'static str, String)>;
 
-/// Open the person's editor on a form for `edit`, then apply what they saved.
-fn run_edit(spec: &mut Spec, edit: &Edit, message: &str) -> Result<Option<String>> {
+/// Open the person's editor on a form for `edit`, then apply what they
+/// saved. `open_editor` is `editor::edit`; tests stand in for the person.
+fn run_edit(
+    spec: &mut Spec,
+    edit: &Edit,
+    message: &str,
+    open_editor: &mut dyn FnMut(&str) -> editor::Outcome,
+) -> Result<Option<String>> {
     let snapshot = spec.snapshot()?;
     let (heading, fields, sections): (String, Fields, Fields) = match edit {
         Edit::AddRequirement(area) => (
@@ -938,7 +957,7 @@ fn run_edit(spec: &mut Spec, edit: &Edit, message: &str) -> Result<Option<String
         ),
     };
     let template = form::write(&heading, &fields, &sections);
-    let saved = match editor::edit(&template, ".md") {
+    let saved = match open_editor(&template) {
         editor::Outcome::Saved(text) => text,
         editor::Outcome::SavedThenFailed { text, error } => {
             return Err(anyhow!("{error}; what was saved is not applied:\n{text}"));
@@ -1699,7 +1718,8 @@ fn draw_help(frame: &mut Frame, theme: &Theme) {
 gt gT  Ngt   next and previous view; view N (1 requirements … 6 history)
 j k  gg G    move; with a count: 5j, 12gg, 3G;  0  the top
 Ctrl-d Ctrl-u  half a page;  Tab Shift-Tab  list or detail pane
-J K          scroll the detail
+↓ ↑  Home End  move, as j k gg G do
+J K  PgDn PgUp  scroll the detail
 /  n N       find in this view, next and previous match; Esc clears
 f  [ ]       requirements: by status; one area at a time
 a            add, in your editor ($VISUAL or $EDITOR)
@@ -1767,7 +1787,8 @@ fn draw_report(frame: &mut Frame, theme: &Theme, title: &str, lines: &[(String, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{NewRequirement, tests::*};
+    use crate::home::Home;
+    use crate::spec::{MilestoneEdit, NewDecision, NewRequirement, tests::*};
     use ratatui::{Terminal, backend::TestBackend};
 
     fn screen(terminal: &Terminal<TestBackend>) -> String {
@@ -1959,6 +1980,498 @@ mod tests {
         ));
         press(&mut app, &mut spec, "n");
         assert_eq!(app.mode, Mode::Normal);
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    fn press(app: &mut App, spec: &mut Spec, keys: &str) {
+        for c in keys.chars() {
+            handle(app, spec, KeyEvent::from(KeyCode::Char(c))).unwrap();
+        }
+    }
+
+    fn control(app: &mut App, spec: &mut Spec, c: char) {
+        handle(app, spec, KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)).unwrap();
+    }
+
+    fn drawn(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, app, &Theme::catppuccin_mocha()))
+            .unwrap();
+        screen(&terminal)
+    }
+
+    /// A spec with one area and `n` requirements in it, for the viewer as
+    /// the person sees it.
+    fn spec_with(project: &std::path::Path, n: usize) -> Spec {
+        let mut spec = new_spec(project);
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            for i in 1..=n {
+                s.add_requirement(NewRequirement {
+                    area: "SAFE".into(),
+                    statement: format!("Rule number {i}."),
+                    ..Default::default()
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        spec.actor = "tui".into();
+        spec
+    }
+
+    /// Another handle on the same spec, as an agent's MCP server or the CLI
+    /// in another terminal holds it.
+    fn elsewhere(project: &std::path::Path) -> Spec {
+        Spec::open(Home::at(project.join("spec")), "cli").unwrap()
+    }
+
+    /// Copy a spec folder as a clone of its repository would hold it: the
+    /// journal and files, not the local database.
+    fn copy_spec(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("specpnt.sqlite3") {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                copy_spec(&entry.path(), &to.join(&name));
+            } else {
+                std::fs::copy(entry.path(), to.join(&name)).unwrap();
+            }
+        }
+    }
+
+    /// VIEW-001: each view shows its items, not only its title: a decision,
+    /// a milestone, a document and a revision.
+    #[test]
+    fn every_view_shows_its_items() {
+        let project = temp_project();
+        let mut spec = spec_with(&project, 1);
+        spec.change("", |s| {
+            s.add_decision(NewDecision {
+                title: "Keep the journal plain".into(),
+                ..Default::default()
+            })?;
+            s.set_milestone(
+                "M0",
+                MilestoneEdit {
+                    title: Some("First light".into()),
+                    ..Default::default()
+                },
+            )?;
+            tools::call(
+                s,
+                "set_document",
+                &json!({"slug": "field-guide", "title": "The field guide", "body": "Read me first."}),
+            )
+        })
+        .unwrap();
+        let mut app = App::new(&spec).unwrap();
+        let wanted = [
+            (0, "Rule number 1."),
+            (1, "Keep the journal plain"),
+            (2, "First light"),
+            (3, "field-guide"),
+            (AREAS_VIEW, "safety"),
+            (HISTORY_VIEW, "add SAFE-001"),
+        ];
+        for (view, text) in wanted {
+            app.switch(view);
+            let shown = drawn(&mut app, 160, 30);
+            assert!(shown.contains(text), "view {view} lacks {text:?}: {shown}");
+        }
+        // The document's own text is in the detail when it is selected.
+        app.switch(3);
+        let row = app.documents().iter().position(|d| d.slug == "field-guide").unwrap();
+        app.select(row);
+        assert!(drawn(&mut app, 160, 30).contains("Read me first."));
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// VIEW-001: a change made elsewhere, by another process on the same
+    /// database, shows in the viewer at its next look, unasked.
+    #[test]
+    fn a_change_made_elsewhere_shows_without_asking() {
+        let project = temp_project();
+        let mut spec = spec_with(&project, 1);
+        let mut app = App::new(&spec).unwrap();
+        let mut seen = journal_stamp(&spec);
+        assert!(!drawn(&mut app, 160, 30).contains("Added by an agent."));
+        elsewhere(&project)
+            .change("", |s| {
+                s.add_requirement(NewRequirement {
+                    area: "SAFE".into(),
+                    statement: "Added by an agent.".into(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        follow(&mut app, &mut spec, &mut seen).unwrap();
+        assert!(drawn(&mut app, 160, 30).contains("Added by an agent."));
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// VIEW-001: revisions a `git pull` brings into the journal show too,
+    /// though nothing wrote this database.
+    #[test]
+    fn revisions_pulled_into_the_journal_show_without_asking() {
+        let project = temp_project();
+        let mut spec = spec_with(&project, 1);
+        let mut app = App::new(&spec).unwrap();
+        let mut seen = journal_stamp(&spec);
+        // A clone elsewhere makes a change; the pull brings its journal here.
+        let clone = temp_project();
+        copy_spec(&project.join("spec"), &clone.join("spec"));
+        let mut other = Spec::open(Home::at(clone.join("spec")), "cli").unwrap();
+        other
+            .change("", |s| {
+                s.add_requirement(NewRequirement {
+                    area: "SAFE".into(),
+                    statement: "Pulled from a clone.".into(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        std::fs::copy(other.home.journal_path(), spec.home.journal_path()).unwrap();
+        follow(&mut app, &mut spec, &mut seen).unwrap();
+        assert!(drawn(&mut app, 160, 30).contains("Pulled from a clone."));
+        assert!(
+            app.note
+                .as_ref()
+                .is_some_and(|(n, _)| n.contains("took in 1 revisions"))
+        );
+        drop(other);
+        std::fs::remove_dir_all(project).ok();
+        std::fs::remove_dir_all(clone).ok();
+    }
+
+    /// An editor for the tests: it makes each `(from, to)` replacement in
+    /// the form, as a person would in their own editor, and saves.
+    fn editing(replacements: &[(&str, &str)]) -> impl FnMut(&str) -> editor::Outcome {
+        let replacements: Vec<(String, String)> = replacements
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        move |form: &str| {
+            let mut text = form.to_string();
+            for (from, to) in &replacements {
+                assert!(text.contains(from.as_str()), "{from:?} is not in\n{form}");
+                text = text.replacen(from.as_str(), to, 1);
+            }
+            editor::Outcome::Saved(text)
+        }
+    }
+
+    /// VIEW-002: build with what proves it, reprioritise and back to
+    /// proposed, each by its key.
+    #[test]
+    fn build_priority_and_back_to_proposed_go_by_their_keys() {
+        let project = temp_project();
+        let mut spec = spec_with(&project, 1);
+        let mut app = App::new(&spec).unwrap();
+        app.status_filter = 0;
+        let before = spec.requirement("SAFE-001").unwrap().priority;
+        press(&mut app, &mut spec, "p");
+        assert_eq!(spec.requirement("SAFE-001").unwrap().priority, before.next());
+        press(&mut app, &mut spec, "p");
+        assert_eq!(spec.requirement("SAFE-001").unwrap().priority, before.next().next());
+        press(&mut app, &mut spec, "A");
+        press(&mut app, &mut spec, "B");
+        press(&mut app, &mut spec, "tests::proof");
+        handle(&mut app, &mut spec, KeyEvent::from(KeyCode::Enter)).unwrap();
+        let r = spec.requirement("SAFE-001").unwrap();
+        assert_eq!((r.status, r.note.as_str()), (Status::Built, "tests::proof"));
+        press(&mut app, &mut spec, "P");
+        assert_eq!(spec.requirement("SAFE-001").unwrap().status, Status::Proposed);
+        assert!(
+            spec.history(None, Some("SAFE-001"), 5)
+                .unwrap()
+                .iter()
+                .all(|r| r.actor == "tui")
+        );
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// VIEW-002: `a` and `e` hand a form to the person's editor, and what
+    /// they save there is added or changed.
+    #[test]
+    fn a_requirement_is_added_and_edited_in_the_editor() {
+        let project = temp_project();
+        let mut spec = spec_with(&project, 1);
+        let mut app = App::new(&spec).unwrap();
+        press(&mut app, &mut spec, "a");
+        let add = app.pending.take().unwrap();
+        let mut editor = editing(&[("statement: \n", "statement: Added by hand.\n")]);
+        run_edit(&mut spec, &add, "", &mut editor).unwrap().unwrap();
+        let added = spec.requirement("SAFE-002").unwrap();
+        assert_eq!(
+            (added.statement.as_str(), added.area.as_str()),
+            ("Added by hand.", "SAFE")
+        );
+
+        press(&mut app, &mut spec, "e");
+        let edit = app.pending.take().unwrap();
+        assert_eq!(edit, Edit::Requirement("SAFE-001".into()));
+        let mut editor = editing(&[("statement: Rule number 1.", "statement: Rule number one.")]);
+        run_edit(&mut spec, &edit, "Said better", &mut editor).unwrap().unwrap();
+        assert_eq!(spec.requirement("SAFE-001").unwrap().statement, "Rule number one.");
+        let last = &spec.history(None, Some("SAFE-001"), 1).unwrap()[0];
+        assert!(last.message.ends_with("Said better"), "{}", last.message);
+
+        // Closing the editor on the form as it was changes nothing.
+        let unchanged = run_edit(&mut spec, &edit, "", &mut |form: &str| {
+            editor::Outcome::Saved(form.into())
+        });
+        assert_eq!(unchanged.unwrap(), None);
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// VIEW-004: areas are added and edited, and the project set, through
+    /// the editor.
+    #[test]
+    fn areas_and_the_project_are_changed_in_the_editor() {
+        let project = temp_project();
+        let mut spec = spec_with(&project, 1);
+        let mut app = App::new(&spec).unwrap();
+        press(&mut app, &mut spec, "5gt");
+        press(&mut app, &mut spec, "a");
+        let add = app.pending.take().unwrap();
+        let mut editor = editing(&[("code: \n", "code: DOCS\n"), ("title: \n", "title: documents\n")]);
+        run_edit(&mut spec, &add, "", &mut editor).unwrap().unwrap();
+        assert_eq!(spec.area("DOCS").unwrap().title, "documents");
+
+        app.reload(&spec).unwrap();
+        press(&mut app, &mut spec, "gg");
+        press(&mut app, &mut spec, "e");
+        let edit = app.pending.take().unwrap();
+        assert_eq!(edit, Edit::Area("SAFE".into()));
+        let mut editor = editing(&[("title: safety", "title: safety first")]);
+        run_edit(&mut spec, &edit, "", &mut editor).unwrap().unwrap();
+        assert_eq!(spec.area("SAFE").unwrap().title, "safety first");
+
+        press(&mut app, &mut spec, "E");
+        let edit = app.pending.take().unwrap();
+        let mut editor = editing(&[("name: demo", "name: renamed")]);
+        run_edit(&mut spec, &edit, "", &mut editor).unwrap().unwrap();
+        assert_eq!(spec.snapshot().unwrap().project.name, "renamed");
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// VIEW-003: Ctrl-d and Ctrl-u move half the list's drawn height, in the
+    /// list, or scroll the detail by as much when it has focus.
+    #[test]
+    fn control_d_and_control_u_move_half_a_page() {
+        let project = temp_project();
+        let mut spec = spec_with(&project, 30);
+        let mut app = App::new(&spec).unwrap();
+        drawn(&mut app, 80, 30);
+        let half = app.list_height / 2;
+        assert!(half >= 2, "{}", app.list_height);
+        control(&mut app, &mut spec, 'd');
+        assert_eq!(app.selected(), Some(half));
+        control(&mut app, &mut spec, 'd');
+        assert_eq!(app.selected(), Some(2 * half));
+        control(&mut app, &mut spec, 'u');
+        assert_eq!(app.selected(), Some(half));
+        handle(&mut app, &mut spec, KeyEvent::from(KeyCode::Tab)).unwrap();
+        control(&mut app, &mut spec, 'd');
+        assert_eq!((app.selected(), usize::from(app.scroll)), (Some(half), half));
+        control(&mut app, &mut spec, 'u');
+        assert_eq!(app.scroll, 0);
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// VIEW-003: Ctrl-l reads the spec again, so a change made elsewhere
+    /// shows at once.
+    #[test]
+    fn control_l_reads_a_change_made_elsewhere() {
+        let project = temp_project();
+        let mut spec = spec_with(&project, 1);
+        let mut app = App::new(&spec).unwrap();
+        elsewhere(&project)
+            .change("", |s| {
+                s.add_requirement(NewRequirement {
+                    area: "SAFE".into(),
+                    statement: "Seen after Ctrl-l.".into(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        assert!(!drawn(&mut app, 160, 30).contains("Seen after Ctrl-l."));
+        control(&mut app, &mut spec, 'l');
+        assert!(app.redraw);
+        assert!(drawn(&mut app, 160, 30).contains("Seen after Ctrl-l."));
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// The keys `normal_key` binds, read from its own source, each as the
+    /// help writes it.
+    fn bound_keys() -> Vec<String> {
+        let source = include_str!("mod.rs");
+        let start = source.find("fn normal_key(").unwrap();
+        let end = start + source[start..].find("\n}\n").unwrap();
+        let body = &source[start..end];
+        // The second keys of g come first, up to their `return`.
+        let g_end = body.find("return Ok(true);").unwrap();
+        let mut keys = vec!["Ctrl-c".to_string()]; // in `handle`, before any mode
+        for (at, _) in body.match_indices("KeyCode::") {
+            let rest = &body[at + "KeyCode::".len()..];
+            let line = rest.lines().next().unwrap();
+            let name: String = rest.chars().take_while(char::is_ascii_alphanumeric).collect();
+            let found: Vec<String> = match name.as_str() {
+                "Char" => {
+                    let pattern = &line[..line.find("=>").unwrap_or(line.len())];
+                    let pattern = &pattern[..pattern.find(" if ").unwrap_or(pattern.len())];
+                    if pattern.contains("..=") {
+                        vec!["count".into()]
+                    } else {
+                        let chars: Vec<char> = pattern
+                            .split('\'')
+                            .skip(1)
+                            .step_by(2)
+                            .filter_map(|c| c.chars().next())
+                            .collect();
+                        chars
+                            .iter()
+                            .map(|c| {
+                                if at < g_end {
+                                    format!("g{c}")
+                                } else if line.contains("if control") {
+                                    format!("Ctrl-{c}")
+                                } else {
+                                    c.to_string()
+                                }
+                            })
+                            .collect()
+                    }
+                }
+                "Tab" => vec!["Tab".into()],
+                "BackTab" => vec!["Shift-Tab".into()],
+                "Esc" => vec!["Esc".into()],
+                "Enter" => vec!["Enter".into()],
+                "Down" => vec!["↓".into()],
+                "Up" => vec!["↑".into()],
+                "Home" => vec!["Home".into()],
+                "End" => vec!["End".into()],
+                "PageDown" => vec!["PgDn".into()],
+                "PageUp" => vec!["PgUp".into()],
+                other => panic!("normal_key binds KeyCode::{other}: say here how the help writes it"),
+            };
+            keys.extend(found);
+        }
+        // g alone only waits for its second key: the help lists gg, gt, gT.
+        keys.retain(|k| k != "g");
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// VIEW-003: `?` opens the help, and the help lists every key the
+    /// viewer binds.
+    #[test]
+    fn the_help_lists_every_bound_key() {
+        let project = temp_project();
+        let mut spec = spec_with(&project, 1);
+        let mut app = App::new(&spec).unwrap();
+        press(&mut app, &mut spec, "?");
+        assert_eq!(app.mode, Mode::Help);
+        let (width, height) = (100, 30);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &Theme::catppuccin_mocha()))
+            .unwrap();
+        // Only what is inside the help's box counts.
+        let rect = centred(Rect::new(0, 0, width, height), 78, 24);
+        let buffer = terminal.backend().buffer();
+        let mut help = String::new();
+        for y in rect.y..rect.y + rect.height {
+            for x in rect.x..rect.x + rect.width {
+                let symbol = buffer[(x, y)].symbol();
+                help.push_str(if "│─┌┐└┘".contains(symbol) {
+                    " "
+                } else {
+                    symbol
+                });
+            }
+            help.push('\n');
+        }
+        let words: Vec<&str> = help.split([' ', '\n', ',', ';']).filter(|w| !w.is_empty()).collect();
+        let keys = bound_keys();
+        assert!(keys.len() > 30, "{keys:?}");
+        for key in keys {
+            let listed = if key == "count" {
+                help.contains("count")
+            } else {
+                words.contains(&key.as_str())
+            };
+            assert!(listed, "the help does not list {key}:\n{help}");
+        }
+        // Any key closes it.
+        press(&mut app, &mut spec, "x");
+        assert_eq!(app.mode, Mode::Normal);
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// VIEW-004: S, confirmed with y, commits the spec's files and pushes
+    /// them to its remote; any other answer pushes nothing.
+    #[test]
+    fn push_after_confirming_reaches_the_remote() {
+        let project = temp_project();
+        let remote = project.join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&remote, &["init", "--quiet", "--bare", "-b", "main"]);
+        let dir = project.join("spec");
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::git::init(&dir).unwrap();
+        git(&dir, &["config", "user.name", "Test"]);
+        git(&dir, &["config", "user.email", "test@example.test"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
+        let (mut spec, _) = Spec::init(
+            &project,
+            crate::spec::InitOptions {
+                name: Some("demo".into()),
+                owner: None,
+                folder: "spec".into(),
+                git: true,
+                remote: Some(remote.to_string_lossy().to_string()),
+                create_remote: None,
+            },
+        )
+        .unwrap();
+        spec.actor = "tui".into();
+        spec.change("", |s| s.add_area("SAFE", "safety", "", None)).unwrap();
+        let mut app = App::new(&spec).unwrap();
+
+        press(&mut app, &mut spec, "Sn");
+        assert_eq!(git(&remote, &["rev-list", "--all", "--count"]), "0");
+
+        press(&mut app, &mut spec, "Sy");
+        let head = git(&dir, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&remote, &["rev-parse", "main"]), head);
+        assert!(
+            app.note.as_ref().is_some_and(|(n, warn)| n.contains("pushed") && !warn),
+            "{:?}",
+            app.note
+        );
         std::fs::remove_dir_all(project).ok();
     }
 }
