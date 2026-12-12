@@ -340,7 +340,25 @@ fn the_server_names_no_folder_by_its_absolute_path() {
     assert!(text.contains("conflict markers") && !absolute(&text), "{text}");
 
     // Broken before the start, the server still starts (A17): status
-    // answers what to do, every other tool fails with it, no folder named.
+    // answers what to do, every other tool fails with it, no folder named,
+    // and nothing in the spec is written.
+    let files = |dir: &Path| -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    found.push((path.clone(), fs::read(&path).unwrap()));
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+    let before = files(&spec);
     let out = replies(serve(
         &here.0,
         &["--spec", spec.to_str().unwrap()],
@@ -359,6 +377,7 @@ fn the_server_names_no_folder_by_its_absolute_path() {
         "{out}"
     );
     assert!(other.contains("conflict markers") && other.ends_with("true"), "{out}");
+    assert!(files(&spec) == before, "the spec was written");
     assert!(!absolute(&out), "{out}");
 }
 
