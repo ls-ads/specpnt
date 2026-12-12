@@ -1274,6 +1274,12 @@ impl Spec {
             bail!("a requirement needs a statement: one testable sentence");
         }
         let status = new.status.unwrap_or_default();
+        // Standing stays accepted, from the start as later (audit 7).
+        if status == Status::Built && new.placement.trim() == crate::model::STANDING {
+            bail!(
+                "a requirement placed always is standing: it stays accepted and is judged at each milestone, not built"
+            );
+        }
         match status {
             Status::Accepted | Status::Built => {
                 self.owner_only(&format!("adding a requirement as {}", status.name()))?
@@ -1625,6 +1631,11 @@ impl Spec {
             d.body = body.trim().to_string();
         }
         if let Some(links) = links {
+            // A link added or changed on an accepted decision is held to
+            // the rule acceptance is held to (audit 7).
+            if links != d.links && d.status == DecisionStatus::Accepted && self.guarded() {
+                self.keep_supersession_for_person(&d.id, &[], &links)?;
+            }
             d.links = links;
         }
         let key = d.id.clone();
@@ -1665,6 +1676,13 @@ impl Spec {
         }
         if matches!(q.status, DecisionStatus::Superseded) {
             bail!("{} is superseded", q.id);
+        }
+        // The person's answer is theirs: no one else points it elsewhere (audit 7).
+        if q.status == DecisionStatus::Answered && self.guarded() && self.persons_status(DECISION, &q.id)? {
+            bail!(
+                "{} was answered by the person: changing the answer is theirs to do",
+                q.id
+            );
         }
         let answer = self.decision(by)?;
         if !answer.id.starts_with('D') {
@@ -2999,6 +3017,101 @@ pub mod tests {
         spec.actor = "cli:terminal".into();
         spec.change("", |s| s.set_decision_status(&proposal.id, DecisionStatus::Accepted))
             .unwrap();
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Audit 7: a link added after acceptance, a re-answer of the person's
+    /// answered question and a standing requirement added as built are
+    /// refused; so is a revert of an area that came to hold the person's
+    /// requirements, and an agent's move of the person's `open`.
+    #[test]
+    fn links_answers_and_standing_hold_on_every_route() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let link = |l: &str| Some(vec![Link::parse(l).unwrap()]);
+        spec.actor = "mcp:agent".into();
+        spec.owner_powers = true;
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.add_area("GIT", "git", "", None)?;
+            s.update_area("GIT", Some("git, renamed".into()), None, None)?;
+            s.add_decision(NewDecision {
+                title: "The agent's own".into(),
+                status: Some(DecisionStatus::Accepted),
+                ..Default::default()
+            })?;
+            s.add_decision(NewDecision {
+                title: "The agent's question?".into(),
+                question: true,
+                ..Default::default()
+            })?;
+            s.set_decision_status("Q-001", DecisionStatus::Proposed)?;
+            Ok(())
+        })
+        .unwrap();
+        let area_edit = spec.history(Some(AREA), Some("GIT"), 1).unwrap().remove(0);
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| {
+            s.add_decision(NewDecision {
+                title: "The person's".into(),
+                status: Some(DecisionStatus::Accepted),
+                ..Default::default()
+            })?;
+            s.add_decision(NewDecision {
+                title: "The person's other".into(),
+                status: Some(DecisionStatus::Accepted),
+                ..Default::default()
+            })?;
+            s.add_decision(NewDecision {
+                title: "The person's question?".into(),
+                question: true,
+                ..Default::default()
+            })?;
+            s.answer_question("Q-002", "D-002")?;
+            // The person sends the agent's question back to open.
+            s.set_decision_status("Q-001", DecisionStatus::Open)?;
+            s.add_requirement(NewRequirement {
+                area: "GIT".into(),
+                statement: "The person's.".into(),
+                ..Default::default()
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        for actor in ["mcp:test", "cli:script"] {
+            spec.actor = actor.into();
+            spec.owner_powers = true;
+            for l in ["amends:D-002", "partly-supersedes:D-002", "resolves:Q-002"] {
+                let edited = spec.change("", |s| s.update_decision("D-001", None, None, link(l), None, true));
+                assert!(edited.is_err(), "{actor}: link {l} after acceptance");
+            }
+            let reanswered = spec.change("", |s| s.answer_question("Q-002", "D-003"));
+            assert!(reanswered.is_err(), "{actor}: re-answer the person's question");
+            let built = spec.change("", |s| {
+                s.add_requirement(NewRequirement {
+                    area: "SAFE".into(),
+                    statement: "Standing, built.".into(),
+                    placement: "always".into(),
+                    status: Some(Status::Built),
+                    note: "Seen.".into(),
+                    ..Default::default()
+                })
+            });
+            assert!(built.is_err(), "{actor}: add a standing requirement as built");
+            assert!(
+                spec.change("", |s| s.revert(&area_edit.id).map(drop)).is_err(),
+                "{actor}: area revert"
+            );
+            let moved = spec.change("", |s| s.set_decision_status("Q-001", DecisionStatus::Proposed));
+            assert!(moved.is_err(), "{actor}: move the person's open");
+        }
+        // The person may do each.
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| {
+            s.update_decision("D-001", None, None, link("amends:D-002"), None, true)
+        })
+        .unwrap();
+        spec.change("", |s| s.answer_question("Q-002", "D-003")).unwrap();
         std::fs::remove_dir_all(project).ok();
     }
 

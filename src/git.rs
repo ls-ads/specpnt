@@ -38,6 +38,11 @@ fn program(name: &str) -> Command {
 /// PATH naming that folder alone, and every home and config folder inside
 /// the test's own temporary folder. A mistake in a test then cannot reach
 /// the person's own programs (a real gh, an agent host) or settings.
+///
+/// Four programs are run unconfined, each by its full path and only to read:
+/// reg.exe, getent and dscl, which the allowance asks for the person's
+/// folders (SAFE-008), and rustc, which tests/cli.rs runs to build its
+/// stand-ins and which needs the host's linker.
 #[cfg(test)]
 pub(crate) mod sandbox {
     use std::{path::PathBuf, process::Command, sync::OnceLock};
@@ -89,6 +94,11 @@ pub(crate) mod sandbox {
         };
         confine(&mut command, &bin);
         command
+    }
+
+    /// A program started by its full path, confined to the sandbox.
+    pub fn confine_here(command: &mut Command) {
+        confine(command, &sandbox().root.join("bin"));
     }
 
     /// PATH to `bin` alone; the home and config folders to the sandbox.

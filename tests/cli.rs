@@ -248,6 +248,114 @@ fn a_spec_is_committed_as_it_changes_and_a_clone_rebuilds_it() {
     specpnt(&project, &["check"]);
 }
 
+/// MCP-015, through the real start: a folder named by --spec outside the
+/// working folder, a broken settings file and a journal with conflict
+/// markers are named to the agent by their last part only.
+#[test]
+fn the_server_names_no_folder_by_its_absolute_path() {
+    let here = Folder::new("paths-here");
+    let elsewhere = Folder::new("paths-elsewhere");
+    let absolute = |text: &str| {
+        let spelt = elsewhere.0.display().to_string();
+        text.contains(&spelt) || text.contains(&spelt.replace('\\', "/"))
+    };
+    // The texts an agent reads, decoded: JSON doubles a backslash.
+    let texts = |stdout: &[u8]| -> String {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .map(|line| {
+                let reply: serde_json::Value = serde_json::from_str(line).unwrap();
+                let result = &reply["result"];
+                format!(
+                    "{} {} {}\n",
+                    result["instructions"].as_str().unwrap_or_default(),
+                    result["content"][0]["text"].as_str().unwrap_or_default(),
+                    result["isError"]
+                )
+            })
+            .collect()
+    };
+    let replies = |output: std::process::Output| -> String {
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        texts(&output.stdout)
+    };
+    let hello = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    let call = |name: &str| {
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                               "params": {"name": name, "arguments": {}}})
+    };
+    let asked = elsewhere.0.to_str().unwrap();
+
+    // No spec in the folder named.
+    let out = replies(serve(
+        &here.0,
+        &["--spec", asked],
+        &[],
+        &[hello.clone(), call("status")],
+    ));
+    assert!(out.contains("specpnt init") && !absolute(&out), "{out}");
+
+    // A spec there whose settings, then journal, a merge left broken.
+    specpnt(&elsewhere.0, &["init", "--name", "demo"]);
+    let spec = elsewhere.0.join("spec");
+    let settings = spec.join(".specpnt/settings.json");
+    fs::write(&settings, "{ not json").unwrap();
+    let out = replies(serve(
+        &here.0,
+        &["--spec", spec.to_str().unwrap()],
+        &[],
+        &[call("show_settings")],
+    ));
+    assert!(
+        out.contains("settings.json") && out.contains("true") && !absolute(&out),
+        "{out}"
+    );
+    fs::remove_file(&settings).unwrap();
+    // The journal is broken while the server runs: a later call reads it.
+    use std::io::{BufRead, Write};
+    let mut child = confined(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(&here.0)
+        .args(["mcp", "--spec", spec.to_str().unwrap()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut ask = move |request: &serde_json::Value| {
+        writeln!(stdin, "{request}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        texts(line.as_bytes())
+    };
+    assert!(ask(&call("status")).contains("false"));
+    let journal = spec.join(".specpnt/journal.jsonl");
+    let mut lines = fs::read_to_string(&journal).unwrap();
+    lines.push_str("<<<<<<< ours\n");
+    fs::write(&journal, lines).unwrap();
+    let text = ask(&call("status"));
+    drop(ask);
+    child.wait().unwrap();
+    assert!(text.contains("conflict markers") && !absolute(&text), "{text}");
+}
+
+/// SAFE-007: the viewer records its changes as the person's, so `specpnt`
+/// without a terminal for its input and output does not start it.
+#[test]
+fn the_viewer_does_not_start_without_a_terminal() {
+    let root = Folder::new("viewer");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    let output = confined(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(&root.0)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("needs a terminal for its input and output"), "{said}");
+}
+
 #[test]
 fn the_mcp_server_answers_on_stdio() {
     let root = Folder::new("mcp");

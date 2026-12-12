@@ -33,6 +33,7 @@ jobs:
               sys.exit("pin every action to a full commit SHA")
           PY
   test:
+    needs: pins
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: false

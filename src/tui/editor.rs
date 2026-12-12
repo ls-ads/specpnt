@@ -112,9 +112,19 @@ fn edit_with(editor: &str, text: &str, suffix: &str) -> Outcome {
 /// shell's first argument, so nothing in it is read as shell syntax.
 #[cfg(not(windows))]
 fn shell(editor: &str, path: &Path) -> Command {
-    let mut command = Command::new("sh");
+    // In tests, by its full path: PATH there names only stand-ins.
+    let sh = if cfg!(test) { "/bin/sh" } else { "sh" };
+    let mut command = Command::new(sh);
     command.arg("-c").arg(format!("{editor} \"$@\"")).arg(editor).arg(path);
+    confine(&mut command);
     command
+}
+
+/// Tests run the shell confined, as every program they start (family rule).
+fn confine(command: &mut Command) {
+    #[cfg(test)]
+    crate::git::sandbox::confine_here(command);
+    let _ = command;
 }
 
 /// `cmd /S /C "<editor> "<path>""`. With `/S`, cmd drops the outer quotes
@@ -129,6 +139,7 @@ fn shell(editor: &str, path: &Path) -> Command {
     let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
     let mut command = Command::new(cmd);
     command.raw_arg(format!("/S /C \"{editor} \"{}\"\"", path.display()));
+    confine(&mut command);
     command
 }
 
@@ -225,12 +236,12 @@ mod tests {
                 format!("\"{}\"", script.display())
             } else {
                 let copy = match saved {
-                    Some(_) => format!("cp '{}' \"$1\"\n", source.display()),
+                    Some(_) => format!("/bin/cp '{}' \"$1\"\n", source.display()),
                     None => String::new(),
                 };
                 let script = self.0.join("editor.sh");
                 fs::write(&script, format!("{copy}exit {status}\n")).unwrap();
-                format!("sh '{}'", script.display())
+                format!("/bin/sh '{}'", script.display())
             }
         }
     }

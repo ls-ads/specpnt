@@ -487,6 +487,11 @@ const NOT_CONTENT: &[&str] = &[
     "project",
 ];
 
+/// Whether a result's field holds the spec's own text.
+pub fn is_content(key: &str) -> bool {
+    !NOT_CONTENT.contains(&key)
+}
+
 fn redact(value: Value) -> Value {
     match value {
         Value::Object(map) => {

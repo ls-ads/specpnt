@@ -60,6 +60,9 @@ an agent can run specpnt under a pseudo-terminal and be recorded as you
 any command you can. Only the history you have pushed survives that. When
 the guard matters, give an agent the server and not a shell.
 
+specpnt believes the journal: a line in it naming `cli:terminal` or `tui`
+counts as yours, whoever wrote the line.
+
 specpnt counts a CLI run as yours when its input is a terminal, and as a
 script (`cli:script`) otherwise: a convention, not a proof.
 

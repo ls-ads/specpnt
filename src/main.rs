@@ -1203,7 +1203,11 @@ fn run(args: Args) -> Result<ExitCode> {
             let home = match Home::find(args.spec.as_deref(), &std::env::current_dir()?) {
                 Ok(home) => home,
                 Err(error) => {
-                    let mut server = mcp::Server::without_spec(error.to_string());
+                    let asked = args
+                        .spec
+                        .clone()
+                        .or_else(|| std::env::var_os("SPECPNT_SPEC").map(PathBuf::from));
+                    let mut server = mcp::Server::without_spec(error.to_string(), asked.as_deref());
                     server.serve(io::stdin().lock(), io::stdout().lock())?;
                     return Ok(ExitCode::SUCCESS);
                 }

@@ -17,10 +17,15 @@ Changes that can refuse, or say, what an earlier build did not:
     requirements (SAFE-010);
   - place accepted work "always", or take it out of "always" (CORE-025);
   - run `render --force` or `--take-over` (SAFE-010).
-- No one marks a standing requirement built: it stays accepted (CORE-025).
+  - add or change a link on an accepted decision that would amend, partly
+    supersede or resolve the person's (SAFE-012);
+  - point a question the person answered to another decision (SAFE-012).
+- No one marks a standing requirement built, or adds one as built: it stays
+  accepted (CORE-025).
 - The viewer starts only with a terminal for both input and output (SAFE-007).
-- Over MCP, no answer names an absolute folder: a folder is named by its last
-  part (MCP-015).
+- Over MCP, no answer names one of the server's own folders by its absolute
+  path: the folder is named by its last part. The spec's own text is left as
+  written (MCP-015).
 - `req add` takes `--no-said` (CORE-016); the viewer's `?` help lists every
   bound key (VIEW-003); an agent without the content power sees the
   `standing` count (CORE-025).
