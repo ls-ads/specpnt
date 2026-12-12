@@ -1876,6 +1876,53 @@ pub mod tests {
         std::fs::remove_dir_all(project).ok();
     }
 
+    /// CORE-007, CORE-021 and CORE-022: a milestone keeps its evidence,
+    /// more than one can be current, and an accepted decision takes notes.
+    #[test]
+    fn milestones_keep_evidence_and_decisions_take_notes() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        let current = |evidence: Option<&str>| MilestoneEdit {
+            title: Some("A step".into()),
+            status: Some(MilestoneStatus::Current),
+            evidence: evidence.map(str::to_string),
+            ..Default::default()
+        };
+        spec.change("", |s| s.set_milestone("M0", current(Some("The tests pass."))))
+            .unwrap();
+        spec.change("", |s| s.set_milestone("M1", current(None))).unwrap();
+        let milestones = spec.snapshot().unwrap().milestones;
+        let current: Vec<&str> = milestones
+            .iter()
+            .filter(|m| m.status == MilestoneStatus::Current)
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(current, ["M0", "M1"]);
+        assert_eq!(milestones[0].evidence, "The tests pass.");
+        let roadmap = fs::read_to_string(project.join("spec/roadmap.md")).unwrap();
+        assert!(roadmap.contains("**Evidence:** The tests pass."), "{roadmap}");
+        let (d, _) = spec
+            .change("", |s| {
+                s.add_decision(NewDecision {
+                    title: "Settled".into(),
+                    status: Some(DecisionStatus::Accepted),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        let (d, _) = spec
+            .change("", |s| {
+                s.add_decision_note(&d.id, "Still holds.", Some("2026-12-12".into()))
+            })
+            .unwrap();
+        assert_eq!(d.status, DecisionStatus::Accepted);
+        assert_eq!(
+            (d.notes[0].date.as_str(), d.notes[0].text.as_str()),
+            ("2026-12-12", "Still holds.")
+        );
+        std::fs::remove_dir_all(project).ok();
+    }
+
     #[test]
     fn accepted_decisions_are_superseded_not_edited() {
         let project = temp_project();

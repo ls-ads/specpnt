@@ -222,3 +222,36 @@ pub fn ignore_in_parent(project: &Path, spec_name: &str) -> Result<bool> {
     std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn in_repo(dir: &Path, args: &[&str]) -> String {
+        let output = git(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}");
+        text(&output)
+    }
+
+    /// GIT-005: when the commit fails, here because signing is required
+    /// and the signing program does not exist, nothing is left staged to
+    /// ride along in the next commit.
+    #[test]
+    fn a_failed_commit_leaves_nothing_staged() {
+        let dir = std::env::temp_dir().join(format!("specpnt-git-{}", crate::store::random_tag()));
+        std::fs::create_dir_all(&dir).unwrap();
+        init(&dir).unwrap();
+        for (key, value) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.test"),
+            ("commit.gpgsign", "true"),
+            ("gpg.program", "specpnt-no-such-signer"),
+        ] {
+            in_repo(&dir, &["config", key, value]);
+        }
+        std::fs::write(dir.join("roadmap.md"), "# Roadmap\n").unwrap();
+        assert!(commit(&dir, &[PathBuf::from("roadmap.md")], "Try").is_err());
+        assert_eq!(in_repo(&dir, &["diff", "--cached", "--name-only"]), "");
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
