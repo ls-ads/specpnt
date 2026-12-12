@@ -77,6 +77,14 @@ pub fn check(spec: &Spec) -> Result<Vec<Finding>> {
                 "built, but its note does not say what proves it (a test, a built/ record)".into(),
             ));
         }
+        // A standing requirement is judged at each milestone, never built.
+        if r.status == Status::Built && r.placement == crate::model::STANDING {
+            found.push(finding(
+                "warning",
+                &r.id,
+                "is placed always but marked built: a standing requirement stays accepted".into(),
+            ));
+        }
         if r.milestone.is_empty() && r.placement.is_empty() && r.status != Status::Dropped {
             found.push(finding("warning", &r.id, "has no milestone".into()));
         }
@@ -290,6 +298,9 @@ mod tests {
             for id in ["SAFE-001", "SAFE-002", "SAFE-003"] {
                 s.set_status(id, crate::model::Status::Accepted, None, None)?;
             }
+            s.add_requirement(req("always"))?;
+            s.set_status("SAFE-005", crate::model::Status::Accepted, None, None)?;
+            s.set_status("SAFE-005", crate::model::Status::Built, Some("Reviewed.".into()), None)?;
             Ok(())
         })
         .unwrap();
@@ -317,6 +328,17 @@ mod tests {
             found
                 .iter()
                 .any(|f| f.level == "info" && f.message.starts_with("1 standing requirement (SAFE-001)")),
+            "{found:?}"
+        );
+        // One placed always but built is a mistake check names.
+        assert!(
+            found
+                .iter()
+                .any(|f| f.level == "warning" && f.key == "SAFE-005" && f.message.contains("stays accepted")),
+            "{found:?}"
+        );
+        assert!(
+            !found.iter().any(|f| f.key == "SAFE-001" && f.level == "warning"),
             "{found:?}"
         );
         std::fs::remove_dir_all(project).ok();
