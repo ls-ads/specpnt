@@ -22,7 +22,8 @@ use specpnt::{
 #[command(
     name = "specpnt",
     bin_name = "specpnt",
-    version,
+    // `specpnt 0.1.0-alpha (SHORTSHA YYYY-MM-DD)`: build.rs names the commit.
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SPECPNT_BUILD"), ")"),
     about = "Specifications as data: requirements, decisions, milestones and documents, versioned in SQLite and \
              committed to the spec's private git repository.",
     after_help = "With no command, opens the viewer. The spec is found from the current folder: `spec/` here or \

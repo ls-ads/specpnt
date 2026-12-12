@@ -1,6 +1,6 @@
 [package]
 name = "specpnt"
-version = "0.1.0"
+version = "0.1.0-alpha"
 edition = "2024"
 description = "Specifications as data: requirements, decisions, milestones and documents in SQLite, versioned, committed to a private git repo, managed from the CLI, MCP or a terminal viewer."
 license = "GPL-3.0-only"

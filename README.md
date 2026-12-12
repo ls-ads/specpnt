@@ -2,7 +2,7 @@
 
 specpnt keeps a project's specification as data (requirements, decisions, milestones and documents), for the person who owns the project and the agents who help build it.
 
-> **Status: early, no release yet.**
+> **Status: alpha.** One pre-release, `v0.1.0-alpha`, rebuilt on every passing change.
 
 Part of datapnt, with [gridpnt](https://github.com/ls-ads/gridpnt), [storypnt](https://github.com/ls-ads/storypnt), [filepnt](https://github.com/ls-ads/filepnt) and [modelpnt](https://github.com/ls-ads/modelpnt).
 
@@ -18,13 +18,13 @@ Part of datapnt, with [gridpnt](https://github.com/ls-ads/gridpnt), [storypnt](h
 
 ## Install
 
-Build from source with Rust:
+specpnt is in alpha: the one release, [`v0.1.0-alpha`](https://github.com/ls-ads/specpnt/releases/tag/v0.1.0-alpha), is rebuilt from `main` on every change that passes CI, so expect breaking changes. Download the archive for your system (Linux, macOS or Windows, x86-64 or ARM), check it against `SHA256SUMS.txt`, and put `specpnt` on your PATH. Or build it with Rust:
 
 ```sh
 cargo install --git https://github.com/ls-ads/specpnt --locked
 ```
 
-A tagged release will carry archives for Linux, macOS and Windows, with SHA-256 checksums and build provenance.
+`specpnt --version` names the commit and date of the build. More in [docs/install.md](docs/install.md).
 
 ## Quick start
 
@@ -70,6 +70,7 @@ specpnt talks to no network service except through `git` and `gh`, and only when
 
 ## Documentation
 
+- [Installing](docs/install.md)
 - [Why specpnt](docs/why.md)
 - [How the spec is stored](docs/storage.md)
 - [The command line](docs/cli.md)

@@ -1,15 +1,28 @@
 name: release
 
+# The one alpha release (datapnt-convention RELEASES.md): rebuilt from main
+# whenever CI passes there, or by hand, and published over the pre-release
+# v0.1.0-alpha. A commit whose CI is red or unfinished is never released;
+# pushing a tag releases nothing.
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# One release at a time, in order: each publishes over the last.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  TAG: v0.1.0-alpha
+
 jobs:
-  # A release is built only from workflows whose actions are pinned (audit 6).
   pins:
     name: actions pinned
     runs-on: ubuntu-latest
@@ -31,8 +44,44 @@ jobs:
               print("\n".join(bad))
               sys.exit("pin every action to a full commit SHA")
           PY
-  build:
+  # Which commit, and only one whose CI passed on main.
+  gate:
     needs: pins
+    name: commit with green CI
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          if [ "$EVENT" = workflow_run ]; then
+            if [ "$RUN_CONCLUSION" != success ] || [ "$RUN_BRANCH" != main ] || [ "$RUN_EVENT" != push ]; then
+              echo "CI on $RUN_BRANCH ($RUN_EVENT) was $RUN_CONCLUSION: nothing is released"
+              exit 1
+            fi
+            sha="$RUN_SHA"
+          else
+            sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+            ok="$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci --commit "$sha" --json conclusion,event \
+                  --jq '[.[] | select(.event == "push" and .conclusion == "success")] | length')"
+            if [ "$ok" = 0 ]; then
+              echo "CI has not passed on main's $sha: nothing is released"
+              exit 1
+            fi
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: gate
     name: build (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -68,33 +117,39 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
       - name: Install Rust
-        run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
-      - name: Format
-        run: cargo fmt --check
-      - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: rustup update stable && rustup default stable
       - name: Test
         run: cargo test --locked
       - name: Build release
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked
-      - name: Verify binary version matches tag
+      - name: Check the binary
+        # It starts; --version names this version and commit; and nothing a
+        # test build reads is in it (the test sandbox is compiled out).
         shell: bash
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
         run: |
           actual="$(./${{ matrix.binary }} --version | tr -d '\r')"
-          tag="${GITHUB_REF_NAME#v}"
-          base="${tag%%-*}"
-          if [ "$actual" != "specpnt $tag" ] && [ "$actual" != "specpnt $base" ]; then
-            echo "expected 'specpnt $tag' (or 'specpnt $base'), got '$actual'"
-            exit 1
-          fi
+          case "$actual" in
+            "specpnt 0.1.0-alpha (${SHA:0:7} "*")") ;;
+            *) echo "expected 'specpnt 0.1.0-alpha (${SHA:0:7} DATE)', got '$actual'"; exit 1 ;;
+          esac
+          for marker in SPECPNT_TEST_OS_HOME specpnt-lib-sandbox; do
+            if grep -q -a "$marker" "./${{ matrix.binary }}"; then
+              echo "the release binary holds the test marker $marker"
+              exit 1
+            fi
+          done
       - name: Package (Unix)
         if: matrix.ext == 'tar.gz'
         shell: bash
         run: |
-          name="specpnt-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="specpnt-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${name}"
           cp "${{ matrix.binary }}" LICENSE README.md "dist/${name}/"
           tar -czf "dist/${name}.tar.gz" -C dist "${name}"
@@ -102,7 +157,7 @@ jobs:
         if: matrix.ext == 'zip'
         shell: pwsh
         run: |
-          $name = "specpnt-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          $name = "specpnt-$env:TAG-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist\$name" | Out-Null
           Copy-Item "${{ matrix.binary }}", "LICENSE", "README.md" "dist\$name\"
           Compress-Archive -Path "dist\$name" -DestinationPath "dist\$name.zip"
@@ -110,13 +165,16 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-${{ matrix.target }}
-          path: dist/specpnt-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.ext }}
+          path: dist/specpnt-${{ env.TAG }}-${{ matrix.target }}.${{ matrix.ext }}
           if-no-files-found: error
           retention-days: 7
 
+  # The only job that writes. A target that did not build is left out and
+  # named in the notes.
   publish:
-    name: publish release
-    needs: build
+    name: publish v0.1.0-alpha
+    needs: [gate, build]
+    if: ${{ !cancelled() && needs.gate.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -124,31 +182,56 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
       - name: Download release archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: release-*
           merge-multiple: true
           path: dist
-      - name: Generate SHA-256 checksums
+      - name: Checksums and notes
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
         run: |
           cd dist
+          ls specpnt-* >/dev/null
           sha256sum specpnt-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          date="$(git log -1 --format=%cd --date=short "$SHA")"
+          {
+            echo "Alpha: rebuilt from main on every change that passes CI. Expect breaking changes."
+            echo
+            echo "Commit ${SHA:0:7}, $date. Nothing is signed yet; check a download against SHA256SUMS.txt."
+            missing=""
+            for target in linux-x86_64 linux-arm64 macos-arm64 macos-x86_64 windows-x86_64 windows-arm64; do
+              ls specpnt-"$TAG"-"$target".* >/dev/null 2>&1 || missing="$missing $target"
+            done
+            if [ -n "$missing" ]; then
+              echo
+              echo "Not built this time:$missing."
+            fi
+          } > ../notes.md
+          cat ../notes.md
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: dist/specpnt-*
-      - name: Create GitHub Release
+      - name: Move the tag and replace the release's files
         env:
           GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.gate.outputs.sha }}
         run: |
-          extra=()
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            extra+=(--prerelease)
+          git tag -f "$TAG" "$SHA"
+          git push -f origin "refs/tags/$TAG"
+          title="specpnt $TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$title" --notes-file notes.md --prerelease --latest=false
+            for old in $(gh release view "$TAG" --json assets --jq '.assets[].name'); do
+              [ -e "dist/$old" ] || gh release delete-asset "$TAG" "$old" --yes
+            done
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "$title" --notes-file notes.md \
+              --prerelease --latest=false
           fi
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --verify-tag \
-            --title "specpnt $GITHUB_REF_NAME" \
-            --generate-notes \
-            "${extra[@]}"

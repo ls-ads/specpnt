@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Released as the one alpha, `v0.1.0-alpha`, rebuilt and published over the
+  last whenever CI passes on `main`. `specpnt --version` now names the
+  commit and date of the build.
+
 Visible in the spec's git history:
 
 - Commits stay under the person's git identity. When the change was made by
