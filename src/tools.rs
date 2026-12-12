@@ -86,7 +86,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "list_requirements",
-        description: "Requirements, filtered. `open` lists those proposed or accepted (not built, not dropped).",
+        description: "Requirements, filtered. `open` lists the work still to do: proposed, or accepted and not standing.",
         write: false,
         properties: || {
             json!({"area": s(), "status": status(), "open": b("Only work still to do: proposed, or accepted and not standing (placed always)."),
@@ -1151,7 +1151,8 @@ pub fn run(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
             "render" | "sync" => {
                 let take_over = flag(args, "take_over").unwrap_or(false);
                 let force = flag(args, "force").unwrap_or(false);
-                if (take_over || force) && spec.actor.starts_with("mcp") {
+                // Under A16 a script is held like an agent (audit 6).
+                if (take_over || force) && !spec.is_person() {
                     bail!(
                         "replacing files the person wrote or edited is theirs to do: `specpnt render --take-over` or `--force` in a terminal"
                     );
@@ -1344,6 +1345,28 @@ mod tests {
     }
 
     /// CORE-001: what is read is the database, not the rendered files.
+    /// Audit 6 (7): replacing hand edits or files specpnt did not write is
+    /// the person's, so a script is refused as an agent is (A16).
+    #[test]
+    fn only_the_person_replaces_hand_edits() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        for actor in ["mcp:test", "cli:script"] {
+            spec.actor = actor.into();
+            for flag in ["force", "take_over"] {
+                let error = run(&mut spec, "render", &json!({flag: true})).unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("theirs to do"),
+                    "{actor} {flag}: {error:#}"
+                );
+            }
+            run(&mut spec, "render", &json!({})).unwrap();
+        }
+        spec.actor = "cli:terminal".into();
+        run(&mut spec, "render", &json!({"force": true})).unwrap();
+        std::fs::remove_dir_all(project).ok();
+    }
+
     #[test]
     fn a_hand_edit_to_a_rendered_file_is_not_read_back() {
         let project = temp_project();

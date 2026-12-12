@@ -104,7 +104,18 @@ fn a_spec_is_committed_as_it_changes_and_a_clone_rebuilds_it() {
         fs::read_to_string(spec.join("decisions.md")).unwrap(),
         "# Hand-written decisions\n"
     );
-    specpnt(&project, &["render", "--take-over"]);
+    // Taking them over is the person's, so a script is refused (audit 6)...
+    let refused = Command::new(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(&project)
+        .env_remove("SPECPNT_SPEC")
+        .args(["render", "--take-over"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("theirs to do"));
+    // ...and the person moves their file aside, so a plain render writes it.
+    fs::remove_file(spec.join("decisions.md")).unwrap();
+    specpnt(&project, &["render"]);
     assert!(
         fs::read_to_string(spec.join("decisions.md"))
             .unwrap()

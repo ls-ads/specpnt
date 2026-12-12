@@ -386,6 +386,8 @@ mod tests {
     fn standing_requirements_are_kept_apart_from_open_work() {
         let project = temp_project();
         let mut spec = new_spec(&project);
+        // The person, who alone may place built work always (audit 6).
+        spec.actor = "cli:terminal".into();
         let req = |placement: &str| NewRequirement {
             area: "SAFE".into(),
             statement: format!("Placed {placement}."),
@@ -413,9 +415,20 @@ mod tests {
             for id in ["SAFE-001", "SAFE-002", "SAFE-003"] {
                 s.set_status(id, crate::model::Status::Accepted, None, None)?;
             }
-            s.add_requirement(req("always"))?;
+            // Built, then placed always: as older specs hold it, since
+            // building a standing one is refused now.
+            s.add_requirement(req(""))?;
             s.set_status("SAFE-005", crate::model::Status::Accepted, None, None)?;
             s.set_status("SAFE-005", crate::model::Status::Built, Some("Reviewed.".into()), None)?;
+            s.update_requirement(
+                "SAFE-005",
+                crate::spec::RequirementEdit {
+                    milestone: Some(String::new()),
+                    placement: Some("always".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
             Ok(())
         })
         .unwrap();

@@ -230,7 +230,12 @@ fn text_of(value: &Value) -> Value {
 /// recorded as a script, which only leaves that work unguarded.
 pub fn cli_actor() -> &'static str {
     use std::io::IsTerminal;
-    if std::io::stdin().is_terminal() {
+    actor_for(std::io::stdin().is_terminal())
+}
+
+/// The CLI's actor: the person when its input is a terminal (A16).
+pub fn actor_for(input_is_terminal: bool) -> &'static str {
+    if input_is_terminal {
         "cli:terminal"
     } else {
         "cli:script"
@@ -697,6 +702,11 @@ impl Spec {
     /// Whether this actor is held to the person's-work rule: everyone but
     /// the person (audit 4: the plain `cli` no revision records any more is
     /// held too, so it cannot become a way through).
+    /// Whether this actor is the person: at a terminal or in the viewer.
+    pub fn is_person(&self) -> bool {
+        !self.guarded()
+    }
+
     fn guarded(&self) -> bool {
         !matches!(self.actor.as_str(), "tui" | "cli:terminal")
     }
@@ -1370,6 +1380,17 @@ impl Spec {
         if !r.milestone.is_empty() && !r.placement.is_empty() {
             bail!("a requirement sits in a milestone or in a placement outside them, not both");
         }
+        // Placing work always takes it out of the open list once accepted:
+        // past proposal, that is the person's act (audit 6). On a proposal,
+        // accepting it is the decision, and the list shows it as always.
+        let standing = |q: &Requirement| q.placement == crate::model::STANDING;
+        if self.guarded() && standing(&before) != standing(&r) && before.status != Status::Proposed {
+            bail!(
+                "{} is {}: placing it always, or taking it out of always, is the person's to do",
+                r.id,
+                before.status.name()
+            );
+        }
         if agreed
             && (r.statement != before.statement
                 || r.priority != before.priority
@@ -1396,6 +1417,14 @@ impl Spec {
         reason: Option<String>,
     ) -> Result<Requirement> {
         let mut r = self.requirement(id)?;
+        // A standing requirement is judged at each milestone and stays
+        // accepted, for everyone (audit 6).
+        if status == Status::Built && r.placement == crate::model::STANDING {
+            bail!(
+                "{} is placed always, so it is standing: it stays accepted and is judged at each milestone, not built",
+                r.id
+            );
+        }
         match status {
             Status::Accepted if r.status != Status::Accepted => {
                 self.owner_only(&format!("accepting {}", r.id))?;
@@ -2425,6 +2454,7 @@ pub mod tests {
                 !supersedes.is_empty(),
                 "{actor}: accepted supersession"
             );
+            let superseding = !supersedes.is_empty();
             let (new, _) = spec
                 .change("", |s| {
                     s.add_decision(NewDecision {
@@ -2434,6 +2464,19 @@ pub mod tests {
                     })
                 })
                 .unwrap();
+            // Its own proposal is its own to correct.
+            spec.change("", |s| {
+                s.update_decision(&new.id, Some("Corrected.".into()), None, None, None, true)
+            })
+            .unwrap();
+            // The person accepts the supersession, so it is in effect.
+            if superseding {
+                spec.actor = "cli:terminal".into();
+                spec.change("", |s| s.set_decision_status(&new.id, DecisionStatus::Accepted))
+                    .unwrap();
+                assert_eq!(spec.decision("D-001").unwrap().status, DecisionStatus::Superseded);
+                spec.actor = actor.into();
+            }
             assert!(
                 spec.change("", |s| s.update_decision(
                     "D-001",
@@ -2446,11 +2489,6 @@ pub mod tests {
                 .is_err(),
                 "{actor}: edit after supersession"
             );
-            // Its own decision is its own to correct.
-            spec.change("", |s| {
-                s.update_decision(&new.id, Some("Corrected.".into()), None, None, None, true)
-            })
-            .unwrap();
         }
         // A marking an agent forged into the store is not honoured, and
         // check reports it.
@@ -2961,6 +2999,80 @@ pub mod tests {
         spec.actor = "cli:terminal".into();
         spec.change("", |s| s.set_decision_status(&proposal.id, DecisionStatus::Accepted))
             .unwrap();
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    /// Audit 6, item 6 and 10: a standing requirement is built by no one;
+    /// placing work always, or taking it out, is the person's past a
+    /// proposal; a requirement is in a milestone or a placement, not both.
+    #[test]
+    fn standing_is_kept_by_its_placement_and_never_built() {
+        let project = temp_project();
+        let mut spec = new_spec(&project);
+        spec.actor = "mcp:agent".into();
+        spec.owner_powers = true;
+        let req = |statement: &str, placement: &str| NewRequirement {
+            area: "SAFE".into(),
+            statement: statement.into(),
+            placement: placement.into(),
+            ..Default::default()
+        };
+        let place = |placement: &str| RequirementEdit {
+            placement: Some(placement.into()),
+            ..Default::default()
+        };
+        spec.change("", |s| {
+            s.add_area("SAFE", "safety", "", None)?;
+            s.set_milestone(
+                "M0",
+                MilestoneEdit {
+                    title: Some("First".into()),
+                    ..Default::default()
+                },
+            )?;
+            s.add_requirement(req("Standing.", "always"))?;
+            s.add_requirement(req("Real work.", "per target"))?;
+            s.set_status("SAFE-001", Status::Accepted, None, None)?;
+            s.set_status("SAFE-002", Status::Accepted, None, None)?;
+            // A proposal may be placed always: accepting it is the decision.
+            s.add_requirement(req("Proposed.", ""))?;
+            s.update_requirement("SAFE-003", place("always"), None)?;
+            Ok(())
+        })
+        .unwrap();
+        for actor in ["mcp:test", "cli:script", "cli:terminal"] {
+            spec.actor = actor.into();
+            let built = spec.change("", |s| {
+                s.set_status("SAFE-001", Status::Built, Some("Seen.".into()), None)
+            });
+            assert!(built.is_err(), "{actor}: a standing requirement is never built");
+        }
+        for actor in ["mcp:test", "cli:script"] {
+            spec.actor = actor.into();
+            assert!(
+                spec.change("", |s| s.update_requirement("SAFE-002", place("always"), None))
+                    .is_err(),
+                "{actor}: place accepted work always"
+            );
+            assert!(
+                spec.change("", |s| s.update_requirement("SAFE-001", place("per target"), None))
+                    .is_err(),
+                "{actor}: take a standing one out of always"
+            );
+        }
+        spec.actor = "cli:terminal".into();
+        spec.change("", |s| s.update_requirement("SAFE-002", place("always"), None))
+            .unwrap();
+        let both = RequirementEdit {
+            milestone: Some("M0".into()),
+            ..Default::default()
+        };
+        let error = spec
+            .change("", |s| s.update_requirement("SAFE-003", both, None))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("not both"), "{error:#}");
+        assert_eq!(actor_for(true), "cli:terminal");
+        assert_eq!(actor_for(false), "cli:script");
         std::fs::remove_dir_all(project).ok();
     }
 

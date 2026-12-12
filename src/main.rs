@@ -246,7 +246,7 @@ enum RequirementCommand {
         area: Option<String>,
         #[arg(long)]
         status: Option<String>,
-        /// Only proposed or accepted.
+        /// Only work still to do: proposed, or accepted and not standing.
         #[arg(long)]
         open: bool,
         #[arg(long)]
@@ -1416,6 +1416,16 @@ fn config(args: &Args, command: &ConfigCommand, json_out: bool) -> Result<ExitCo
     Ok(ExitCode::SUCCESS)
 }
 
+/// The viewer records its changes as the person's, so it starts only
+/// where the CLI would count the person as present too: input and output
+/// both a terminal (audit 6, A16).
+fn viewer_may_start(input_is_terminal: bool, output_is_terminal: bool) -> Result<()> {
+    if !input_is_terminal || !output_is_terminal {
+        bail!("the viewer needs a terminal for its input and output; see `specpnt --help` for the commands");
+    }
+    Ok(())
+}
+
 fn view(args: &Args) -> Result<ExitCode> {
     // Bare `specpnt` where there is no spec is a usage error (convention 3.3).
     let cwd = std::env::current_dir()?;
@@ -1426,9 +1436,7 @@ fn view(args: &Args) -> Result<ExitCode> {
             return Ok(ExitCode::from(2));
         }
     };
-    if !io::stdout().is_terminal() {
-        bail!("the viewer needs a terminal; see `specpnt --help` for the commands");
-    }
+    viewer_may_start(io::stdin().is_terminal(), io::stdout().is_terminal())?;
     let mut spec = Spec::open(home, "tui")?;
     tui::run(&mut spec)?;
     Ok(ExitCode::SUCCESS)
@@ -1884,6 +1892,15 @@ fn print_value(name: &str, value: &Value) {
 
 #[cfg(test)]
 mod tests {
+    /// Audit 6 (9): the viewer is the person only with a terminal on both
+    /// sides, as the CLI is with one for its input.
+    #[test]
+    fn the_viewer_starts_only_with_a_terminal_for_input_and_output() {
+        assert!(super::viewer_may_start(true, true).is_ok());
+        assert!(super::viewer_may_start(false, true).is_err());
+        assert!(super::viewer_may_start(true, false).is_err());
+    }
+
     use super::read_typed_name;
 
     /// SAFE-005, SAFE-009: the name typed must be the project's own.
