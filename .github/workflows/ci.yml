@@ -18,13 +18,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Every uses is pinned to a commit
         shell: bash
-        run: |
-          left=$(grep -nE '^\s*-?\s*uses:' .github/workflows/*.yml | grep -vE 'uses:\s*\./|@[0-9a-f]{40}([^0-9a-f]|$)' || true)
-          if [ -n "$left" ]; then
-            echo "not pinned to a 40-character commit SHA:"
-            echo "$left"
-            exit 1
-          fi
+        run: bash .github/scripts/pins.sh
   test:
     name: test (${{ matrix.os }})
     strategy:

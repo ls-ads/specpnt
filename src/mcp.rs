@@ -84,6 +84,55 @@ pub struct Server {
     spec: Option<Spec>,
     missing: String,
     powers: Powers,
+    /// Folders on the person's machine, longest first, that an answer
+    /// names only by their last part (MCP-015): an absolute path tells an
+    /// agent where the person keeps things, and nothing it needs.
+    folders: Vec<(String, String)>,
+}
+
+/// Each folder, and each folder above it, with the name it is given in its
+/// place, spelt with either slash; longest first, so a file inside the spec
+/// keeps its path from the spec down.
+fn folders_to_hide(near: &[std::path::PathBuf]) -> Vec<(String, String)> {
+    let mut folders = Vec::new();
+    for dir in near {
+        for folder in dir.ancestors() {
+            let Some(name) = folder.file_name() else { continue };
+            let name = name.to_string_lossy().to_string();
+            let spelt = folder.display().to_string();
+            for spelling in [spelt.clone(), spelt.replace('\\', "/"), spelt.replace('/', "\\")] {
+                folders.push((spelling, name.clone()));
+            }
+        }
+    }
+    folders.sort_by_key(|(spelling, _)| std::cmp::Reverse(spelling.len()));
+    folders.dedup();
+    folders
+}
+
+/// The folders an answer may come to name: where the server runs, the
+/// spec and the per-user allowance.
+fn near(spec: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut near: Vec<std::path::PathBuf> = std::env::current_dir().into_iter().collect();
+    near.extend(spec.map(std::path::Path::to_path_buf));
+    near.extend(crate::allow::path().ok());
+    near
+}
+
+/// Every string in an answer, with its folders named by their last part.
+fn hide_folders(value: &mut Value, folders: &[(String, String)]) {
+    match value {
+        Value::String(text) => {
+            for (spelling, name) in folders {
+                if text.contains(spelling.as_str()) {
+                    *text = text.replace(spelling.as_str(), name);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| hide_folders(v, folders)),
+        Value::Object(fields) => fields.values_mut().for_each(|v| hide_folders(v, folders)),
+        _ => {}
+    }
 }
 
 impl Server {
@@ -93,10 +142,12 @@ impl Server {
         spec.push_power = powers.push;
         spec.content_power = powers.content;
         spec.write_power = powers.write;
+        let folders = folders_to_hide(&near(Some(&spec.home.dir)));
         Server {
             spec: Some(spec),
             missing: String::new(),
             powers,
+            folders,
         }
     }
 
@@ -107,6 +158,7 @@ impl Server {
             spec: None,
             missing,
             powers: Powers::default(),
+            folders: folders_to_hide(&near(None)),
         }
     }
 
@@ -168,7 +220,14 @@ impl Server {
         }
     }
 
+    /// The reply to one message, naming no folder by its absolute path.
     pub fn answer(&mut self, message: &Value) -> Option<Value> {
+        let mut reply = self.reply(message)?;
+        hide_folders(&mut reply, &self.folders);
+        Some(reply)
+    }
+
+    fn reply(&mut self, message: &Value) -> Option<Value> {
         if message.is_array() {
             return Some(failure(
                 Value::Null,
@@ -658,5 +717,62 @@ mod tests {
             assert_eq!(text, sentence, "{}", tool.name);
             assert_eq!(failed, tool.name != "status", "{}", tool.name);
         }
+    }
+
+    /// Audit 6 (1), MCP-015: the folder found to hold no spec, a broken
+    /// settings file and a journal with conflict markers are named by
+    /// their last part, never by an absolute path.
+    #[test]
+    fn no_answer_names_an_absolute_folder() {
+        let project = temp_project();
+        let absolute = |text: &str| {
+            let spelt = project.display().to_string();
+            text.contains(&spelt) || text.contains(&spelt.replace('\\', "/"))
+        };
+        // No spec: the sentence names the folder searched from.
+        let error = crate::home::Home::find(None, &project).unwrap_err();
+        assert!(absolute(&error.to_string()), "{error}");
+        let mut server = Server::without_spec(error.to_string());
+        server.folders = folders_to_hide(std::slice::from_ref(&project));
+        let hello = server
+            .answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+            .unwrap();
+        let instructions = hello["result"]["instructions"].as_str().unwrap();
+        assert!(
+            !absolute(instructions) && instructions.contains("specpnt init"),
+            "{instructions}"
+        );
+        for tool in tools::TOOLS {
+            let (text, _) = call(&mut server, tool.name, json!({}));
+            assert!(
+                !absolute(&text) && text.contains("specpnt init"),
+                "{}: {text}",
+                tool.name
+            );
+        }
+        // A spec whose settings, then journal, a merge left broken.
+        let spec = new_spec(&project);
+        let (settings, journal) = (spec.home.settings_path(), spec.home.journal_path());
+        let mut server = Server::new(
+            spec,
+            Powers {
+                content: true,
+                ..Powers::default()
+            },
+        );
+        server.folders = folders_to_hide(std::slice::from_ref(&project));
+        std::fs::write(&settings, "{ not json").unwrap();
+        let (text, failed) = call(&mut server, "show_settings", json!({}));
+        assert!(failed && !absolute(&text), "{text}");
+        std::fs::remove_file(&settings).unwrap();
+        let mut lines = std::fs::read_to_string(&journal).unwrap();
+        lines.push_str("<<<<<<< ours\n");
+        std::fs::write(&journal, lines).unwrap();
+        let (text, failed) = call(&mut server, "status", json!({}));
+        assert!(
+            failed && text.contains("conflict markers") && !absolute(&text),
+            "{text}"
+        );
+        std::fs::remove_dir_all(project).ok();
     }
 }

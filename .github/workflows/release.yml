@@ -9,7 +9,17 @@ permissions:
   contents: read
 
 jobs:
+  # A release is built only from workflows whose actions are pinned (audit 6).
+  pins:
+    name: actions pinned
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Every uses is pinned to a commit
+        shell: bash
+        run: bash .github/scripts/pins.sh
   build:
+    needs: pins
     name: build (${{ matrix.target }})
     strategy:
       fail-fast: false
