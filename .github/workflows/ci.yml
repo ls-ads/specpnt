@@ -15,7 +15,7 @@ jobs:
     name: actions pinned
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Every uses is pinned to a commit
         shell: bash
         run: |
@@ -40,7 +40,7 @@ jobs:
             rustflags: -C target-feature=+crt-static
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install Rust
         run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
       - name: Format
