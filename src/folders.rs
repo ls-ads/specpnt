@@ -3,7 +3,24 @@
 
 use std::{env, path::PathBuf};
 
+/// In a test build, the home folder of the tests' own sandbox: lookups of
+/// the person's folders go there instead, so tests in this process never
+/// reach the person's allowance or config (family rule). None, and compiled
+/// out, in every other build.
+#[cfg(test)]
+pub fn tests_home() -> Option<PathBuf> {
+    Some(crate::git::sandbox::home())
+}
+
+#[cfg(not(test))]
+pub fn tests_home() -> Option<PathBuf> {
+    None
+}
+
 pub fn config_dir() -> Option<PathBuf> {
+    if let Some(home) = tests_home() {
+        return Some(home.join("specpnt"));
+    }
     if let Some(dir) = env::var_os("SPECPNT_HOME") {
         return Some(PathBuf::from(dir));
     }

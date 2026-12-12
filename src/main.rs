@@ -1204,10 +1204,7 @@ fn run(args: Args) -> Result<ExitCode> {
             // left with conflict markers: the server starts, and every tool
             // answers what the person does about it.
             // The folder the answer may name: the spec found, else the one asked for.
-            let mut folder = args
-                .spec
-                .clone()
-                .or_else(|| std::env::var_os("SPECPNT_SPEC").map(PathBuf::from));
+            let mut folder = args.spec.clone().or_else(specpnt::home::named_spec);
             let opened = Home::find(args.spec.as_deref(), &std::env::current_dir()?).and_then(|home| {
                 folder = Some(home.dir.clone());
                 Spec::open(home, "mcp")

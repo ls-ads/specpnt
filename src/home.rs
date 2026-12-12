@@ -47,6 +47,15 @@ impl Default for Settings {
     }
 }
 
+/// The spec `SPECPNT_SPEC` names. Tests in this process do not read it, so
+/// the person's own setting cannot point them at their spec (family rule).
+pub fn named_spec() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("SPECPNT_SPEC").map(PathBuf::from)
+}
+
 impl Home {
     pub fn at(dir: impl Into<PathBuf>) -> Home {
         Home { dir: dir.into() }
@@ -105,9 +114,7 @@ impl Home {
     /// `SPECPNT_SPEC`); otherwise the nearest folder, from `start` upward,
     /// that is a spec or holds one at `spec/`.
     pub fn find(explicit: Option<&Path>, start: &Path) -> Result<Home> {
-        let explicit = explicit
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::var_os("SPECPNT_SPEC").map(PathBuf::from));
+        let explicit = explicit.map(Path::to_path_buf).or_else(named_spec);
         if let Some(dir) = explicit {
             let home = Home::at(dir);
             if !home.exists() {

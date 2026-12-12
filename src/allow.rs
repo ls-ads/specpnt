@@ -38,6 +38,11 @@ pub struct Entry {
 /// no usable answer, no allowance is honoured, and the error says why.
 /// Nothing falls back to `APPDATA`, `HOME` or `XDG_CONFIG_HOME`.
 pub fn dir() -> Result<PathBuf> {
+    // Tests in this process never reach the person's own allowance (family
+    // rule): a folder of the tests' own, compiled out of every other build.
+    if let Some(home) = crate::folders::tests_home() {
+        return Ok(home.join("specpnt"));
+    }
     // Tests run the binary against a folder of their own. Only a debug
     // build reads this; `cargo install` builds release, which never does.
     #[cfg(debug_assertions)]
@@ -368,6 +373,18 @@ pub fn remove(spec: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     /// On the three systems CI runs, the OS reports a folder.
+    /// Family rule: tests in this process find the allowance, the config
+    /// folder and the spec by name only inside a folder of their own.
+    #[test]
+    fn tests_never_reach_the_persons_own_folders() {
+        let sandbox = crate::git::sandbox::home();
+        assert!(sandbox.starts_with(std::env::temp_dir()), "{}", sandbox.display());
+        assert!(super::path().unwrap().starts_with(&sandbox));
+        assert!(crate::folders::config_dir().unwrap().starts_with(&sandbox));
+        assert_eq!(crate::home::named_spec(), None);
+    }
+
+    /// The one lookup left: the OS is asked, read only, that it answers.
     #[test]
     fn the_os_reports_a_config_folder() {
         let base = super::os::config_base().expect("the OS reports a per-user config folder");
