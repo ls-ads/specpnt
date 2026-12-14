@@ -77,8 +77,17 @@ jobs:
           folder=$(cd "$project/spec" && { pwd -W 2>/dev/null || pwd -P; })
           printf '[spec %s]\nallow = content\n' "$folder" > "$home/specpnt/allow.ini"
           cd "$project"
-          SPECPNT_TEST_OS_HOME="$home" "$debug" mcp --allow-content < /dev/null
-          if SPECPNT_TEST_OS_HOME="$home" "$release" mcp --allow-content < /dev/null; then
+          # The server starts either way (A19) and says in its instructions
+          # whether content was given: the debug build reads the decoy
+          # allowance, the release build must not.
+          ask='{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}'
+          debug_says=$(echo "$ask" | SPECPNT_TEST_OS_HOME="$home" "$debug" mcp --allow-content)
+          release_says=$(echo "$ask" | SPECPNT_TEST_OS_HOME="$home" "$release" mcp --allow-content)
+          if ! echo "$debug_says" | grep -q "Granted here: content"; then
+            echo "the debug binary did not read the test config home: $debug_says"
+            exit 1
+          fi
+          if echo "$release_says" | grep -q "Granted here: content"; then
             echo "the release binary honoured the test config home"
             exit 1
           fi

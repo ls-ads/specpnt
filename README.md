@@ -51,11 +51,13 @@ Next, see [the command line](docs/cli.md) for the rest of the commands.
 
 ## For agents
 
+Register the MCP server once, for every project:
+
 ```sh
-specpnt install mcp-claude-code          # prints the one registration, and how to allow content per project
+claude mcp add --scope user specpnt -- specpnt mcp --allow-content
 ```
 
-Register it once: it serves every project, opening the spec at or above the folder it starts in. Write, accept and push are on by default; content is granted by the person. Each power can be turned off with `--deny-POWER` at launch or `specpnt config set spec --deny POWER`, and no agent can turn it back on:
+It works in whatever project the session is in, opening the spec at or above that folder. `specpnt install mcp-claude-code` prints this line, and the opencode form. Write, accept and push are on from the start; content needs a grant. Each power can be turned off with `--deny-POWER` at launch or `specpnt config set spec --deny POWER`, and no agent can turn it back on:
 
 - content: read the spec's text (`--allow-content` and `specpnt config set spec --allow content`)
 - write: change or remove what agents wrote, build, drop, revert, apply, sync (on)
@@ -68,7 +70,7 @@ The command line and the MCP server offer the same operations. [docs/agents.md](
 
 ## Security and privacy
 
-specpnt talks to no network service except through `git` and `gh`, and only when asked. It commits only the files it wrote, only to the spec's own repository, and never sets a git identity. An agent's powers need both the person's launch flag and the allowance in the person's own config, and no agent or script changes what the person wrote or decided. The stated limit: an agent with a shell can run `specpnt` itself, so these powers bind only the MCP server. See [SECURITY.md](SECURITY.md).
+specpnt talks to no network service except through `git` and `gh`, and only when asked. It commits only the files it wrote, only to the spec's own repository, and never sets a git identity. An agent may write, accept and push from the start unless the person denies it (`--deny-POWER`, or `specpnt config set spec --deny`), but reads the spec's text only when the person grants content both at launch and in their own config, and no agent or script changes what the person wrote or decided. The stated limit: an agent with a shell can edit the person's config, so a denial guards against accident, not a hostile shell. See [SECURITY.md](SECURITY.md).
 
 ## Documentation
 
