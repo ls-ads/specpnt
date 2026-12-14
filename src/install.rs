@@ -10,9 +10,38 @@ use anyhow::{Result, bail};
 
 pub const TARGETS: &[&str] = &["mcp-claude-code", "mcp-opencode", "claude-md"];
 
+/// Where an agent harness keeps the server's registration: once for the
+/// person, serving every project (A19, MCP-016), or in one project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Scope {
+    #[default]
+    User,
+    Project,
+}
+
 pub fn snippet(target: &str) -> Result<String> {
-    Ok(match target {
-        "mcp-claude-code" => "# Run both in the project folder: the server finds spec/ from there.\n\
+    snippet_for(target, Scope::User)
+}
+
+pub fn snippet_for(target: &str, scope: Scope) -> Result<String> {
+    Ok(match (target, scope) {
+        ("mcp-claude-code", Scope::User) => {
+            "# Register the server once: it serves every project, opening the spec/ at or\n\
+# above the folder it starts in. The flags are the most it may have.\n\
+claude mcp add --scope user specpnt -- specpnt mcp --allow-content --allow-write\n\
+#\n\
+# Then, in each project whose spec an agent may read and change, allow the powers\n\
+# for that spec (you type the project's name). A spec not allowed gets none:\n\
+specpnt config set spec --allow content,write\n\
+#\n\
+# To let the agent accept what you agree to in chat as well, add accept to both\n\
+# (`--allow` is the whole list, so name every power):\n\
+#   ... specpnt mcp --allow-content --allow-write --allow-accept\n\
+#   specpnt config set spec --allow content,write,accept\n\
+# For one project only: specpnt install mcp-claude-code --scope project\n"
+                .to_string()
+        }
+        ("mcp-claude-code", Scope::Project) => "# Run both in the project folder: the server finds spec/ from there.\n\
 # 1. Allow these powers for agents on this spec (you type the project's name):\n\
 specpnt config set spec --allow content,write\n\
 # 2. Register the server with the same powers:\n\
@@ -25,7 +54,24 @@ claude mcp add --scope project specpnt -- specpnt mcp --allow-content --allow-wr
 # Without powers it sees ids, statuses and counts and may only propose:\n\
 #   claude mcp add --scope project specpnt -- specpnt mcp\n"
             .to_string(),
-        "mcp-opencode" => r#"# 1. Allow these powers for agents on this spec (you type the project's name):
+        ("mcp-opencode", Scope::User) => {
+            r#"# Register the server once, in ~/.config/opencode/opencode.json: it serves every
+# project, opening the spec/ at or above the folder it starts in. The flags are
+# the most it may have.
+{
+  "mcp": {
+    "specpnt": { "type": "local", "command": ["specpnt", "mcp", "--allow-content", "--allow-write"], "enabled": true }
+  }
+}
+# Then, in each project whose spec an agent may read and change, allow the powers
+# for that spec (you type the project's name). A spec not allowed gets none:
+specpnt config set spec --allow content,write
+# For one project only: specpnt install mcp-opencode --scope project
+"#
+            .to_string()
+        }
+        ("mcp-opencode", Scope::Project) => {
+            r#"# 1. Allow these powers for agents on this spec (you type the project's name):
 specpnt config set spec --allow content,write
 # 2. In opencode.json, beside the project's spec/ folder:
 {
@@ -35,8 +81,9 @@ specpnt config set spec --allow content,write
 }
 # Without powers, use ["specpnt", "mcp"]: the agent sees ids, statuses and counts and may only propose.
 "#
-        .to_string(),
-        "claude-md" => "## Before working
+            .to_string()
+        }
+        ("claude-md", _) => "## Before working
 
 Requirements live in `spec/`, a separate private repository that is ignored by
 this one and kept by specpnt. If `spec/` exists, run `specpnt overview` (or the
@@ -55,12 +102,35 @@ requirements.
   or pull requests. Citing a requirement ID (e.g. `SAFE-003`) is fine.
 "
         .to_string(),
-        other => bail!("there is no install target `{other}`: {}", TARGETS.join(", ")),
+        (other, _) => bail!("there is no install target `{other}`: {}", TARGETS.join(", ")),
     })
 }
 
 #[cfg(test)]
 mod tests {
+    /// A19, MCP-016: by default the server is registered once per user,
+    /// for every project; `--scope project` prints the per-project form.
+    /// The allowance stays per spec.
+    #[test]
+    fn the_server_is_registered_once_per_user_unless_asked_per_project() {
+        use super::Scope;
+        let claude = super::snippet_for("mcp-claude-code", Scope::User).unwrap();
+        assert!(
+            claude.contains("claude mcp add --scope user specpnt -- specpnt mcp --allow-content --allow-write"),
+            "{claude}"
+        );
+        assert!(!claude.contains("claude mcp add --scope project"), "{claude}");
+        let opencode = super::snippet_for("mcp-opencode", Scope::User).unwrap();
+        assert!(opencode.contains("~/.config/opencode/opencode.json"), "{opencode}");
+        for text in [&claude, &opencode] {
+            assert!(text.contains("once") && text.contains("each project"), "{text}");
+        }
+        let project = super::snippet_for("mcp-claude-code", Scope::Project).unwrap();
+        assert!(project.contains("claude mcp add --scope project specpnt"), "{project}");
+        let project = super::snippet_for("mcp-opencode", Scope::Project).unwrap();
+        assert!(project.contains("beside the project's spec/ folder"), "{project}");
+    }
+
     /// `config set --allow` replaces the allowance (convention A3), so a
     /// snippet that adds a power names the ones already given too.
     #[test]

@@ -52,10 +52,10 @@ Next, see [the command line](docs/cli.md) for the rest of the commands.
 ## For agents
 
 ```sh
-specpnt install mcp-claude-code          # prints the registration and the allowance to add
+specpnt install mcp-claude-code          # prints the one registration, and the allowance per project
 ```
 
-An agent with no powers sees ids, statuses and counts, and may propose requirements, decisions and notes. Each power is granted with a flag on `specpnt mcp` and allowed for the spec with `specpnt config set`:
+Register it once: it serves every project, opening the spec at or above the folder it starts in. An agent with no powers sees ids, statuses and counts, and may propose requirements, decisions and notes. Each power is granted with a flag on `specpnt mcp` and allowed for the spec with `specpnt config set`:
 
 - content: read the spec's text (`--allow-content`)
 - write: change or remove what agents wrote, build, drop, revert, apply, sync (`--allow-write`)

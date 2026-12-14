@@ -85,6 +85,10 @@ enum Command {
         remote: Option<String>,
         #[arg(long, value_name = "OWNER/NAME")]
         create_remote: Option<String>,
+        /// For an agent harness: `user` registers the server once, for every
+        /// project (the default); `project` registers it in this project only.
+        #[arg(long, value_parser = ["user", "project"], default_value = "user")]
+        scope: String,
     },
     /// The spec at a glance: read order, counts, open decisions, conventions.
     Overview,
@@ -677,6 +681,7 @@ fn run(args: Args) -> Result<ExitCode> {
             target,
             remote,
             create_remote,
+            scope,
         } => {
             if target == "git" {
                 let spec = open(&args, "cli")?;
@@ -702,7 +707,12 @@ fn run(args: Args) -> Result<ExitCode> {
                 )?;
                 print_init(&report, args.json);
             } else {
-                print!("{}", install::snippet(target)?);
+                let scope = if scope == "project" {
+                    install::Scope::Project
+                } else {
+                    install::Scope::User
+                };
+                print!("{}", install::snippet_for(target, scope)?);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1231,34 +1241,52 @@ fn run(args: Args) -> Result<ExitCode> {
             .filter(|(_, on)| *on)
             .map(|(p, _)| *p)
             .collect();
-            let missing = allow::missing(&spec.home.dir, &granted)?;
-            if !missing.is_empty() {
-                let flags: Vec<String> = missing.iter().map(|p| format!("--allow-{p}")).collect();
-                // Name the file read: a packaged host (MSIX) may see a
-                // different folder from the one `config set` wrote.
-                bail!(
-                    "{} granted at launch, but {} does not allow {} for this spec. Allow it with \
-                     `specpnt config set {} --allow {}` (you type the project's name), or start without it",
-                    flags.join(" "),
-                    allow::path()?.display(),
+            // The launch flags are a ceiling, the allowance for this spec
+            // decides (A19, MCP-016): one registration serves every
+            // project, so a spec that allows less is served with less, and
+            // the instructions say what was withheld and how to allow it.
+            let mut withheld: Vec<String> = Vec::new();
+            let missing = match allow::missing(&spec.home.dir, &granted) {
+                Ok(missing) => missing,
+                Err(_) => {
+                    withheld.push(format!(
+                        "{} granted at launch, but the person's allowance file could not be read, so none is \
+                         given here: the person checks it with `specpnt config show`",
+                        granted.join(", ")
+                    ));
+                    granted.iter().map(|p| p.to_string()).collect()
+                }
+            };
+            if !missing.is_empty() && withheld.is_empty() {
+                let wanted: Vec<&str> = granted
+                    .iter()
+                    .copied()
+                    .filter(|p| *p != "push" || missing.iter().any(|m| m == p))
+                    .collect();
+                withheld.push(format!(
+                    "{} granted at launch but not allowed for this spec, so not given here: the person allows \
+                     {} with `specpnt config set spec --allow {}` in the project (they type its name)",
                     missing.join(", "),
-                    spec.home.dir.display(),
-                    missing.join(",")
-                );
+                    if missing.len() == 1 { "it" } else { "them" },
+                    wanted.join(",")
+                ));
             }
-            // A grant that cannot apply is refused, not dropped (8.5).
-            if *allow_push && git::remote_url(&spec.home.dir).is_none() {
-                bail!("--allow-push granted, but this spec has no remote to push to: add one, or start without it");
+            let on = |power: &str| granted.contains(&power) && !missing.iter().any(|m| m == power);
+            let mut push = on("push");
+            if push && git::remote_url(&spec.home.dir).is_none() {
+                push = false;
+                withheld.push("push granted, but this spec has no remote, so it is not given here".into());
             }
             let mut server = mcp::Server::new(
                 spec,
                 mcp::Powers {
-                    content: *allow_content,
-                    write: *allow_write,
-                    accept: *allow_accept,
-                    push: *allow_push,
+                    content: on("content"),
+                    write: on("write"),
+                    accept: on("accept"),
+                    push,
                 },
             );
+            server.withheld(withheld);
             server.serve(io::stdin().lock(), io::stdout().lock())?;
             Ok(ExitCode::SUCCESS)
         }

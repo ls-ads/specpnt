@@ -583,6 +583,8 @@ fn a_power_needs_both_the_launch_flag_and_the_per_user_allowance() {
             .unwrap()
             .write_all(
                 concat!(
+                    r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+                    "\n",
                     r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"show","arguments":{"key":"README"}}}"#,
                     "\n"
                 )
@@ -591,12 +593,23 @@ fn a_power_needs_both_the_launch_flag_and_the_per_user_allowance() {
             .unwrap();
         child.wait_with_output().unwrap()
     };
-    let refused = start(&["mcp", "--allow-content"]);
-    assert!(!refused.status.success());
-    let error = String::from_utf8_lossy(&refused.stderr);
+    // Granted at launch but not allowed for this spec: the server starts
+    // without the power (A19, MCP-016: the flags are a ceiling), says so in
+    // its instructions, and refuses the call naming both halves.
+    let withheld = start(&["mcp", "--allow-content"]);
     assert!(
-        error.contains("--allow-content") && error.contains("specpnt config set") && error.contains("allow.ini"),
-        "{error}"
+        withheld.status.success(),
+        "{}",
+        String::from_utf8_lossy(&withheld.stderr)
+    );
+    let text = String::from_utf8_lossy(&withheld.stdout);
+    assert!(
+        text.contains("not allowed for this spec") && text.contains("specpnt config set"),
+        "{text}"
+    );
+    assert!(
+        text.contains("isError\":true") && !text.contains(r#"\"kind\":\"document\""#),
+        "{text}"
     );
 
     // An allow.ini where the environment points is not honoured (8.9).
@@ -611,7 +624,11 @@ fn a_power_needs_both_the_launch_flag_and_the_per_user_allowance() {
         let spec = spec.strip_prefix("//?/").unwrap_or(&spec).to_string();
         fs::write(planted.join("allow.ini"), format!("[{spec}]\nallow = content\n")).unwrap();
     }
-    assert!(!start(&["mcp", "--allow-content"]).status.success());
+    let planted = String::from_utf8_lossy(&start(&["mcp", "--allow-content"]).stdout).to_string();
+    assert!(
+        planted.contains("isError\":true") && !planted.contains(r#"\"kind\":\"document\""#),
+        "{planted}"
+    );
 
     // The person allows it (`config set` asks on a terminal; a test writes the file).
     let dir = config.join("specpnt");
@@ -627,6 +644,117 @@ fn a_power_needs_both_the_launch_flag_and_the_per_user_allowance() {
         text.contains(r#"\"kind\":\"document\""#) && text.contains("isError\":false"),
         "{text}"
     );
+}
+
+/// A19, MCP-016: one registration, the same command and flags, serves
+/// every project. Each server opens the spec at or above the folder it
+/// starts in and has only the powers that spec's allowance gives, so an
+/// agent in one project never reads another's spec; a project without a
+/// spec still starts, and a push power with no remote is withheld, not a
+/// refusal to start.
+#[test]
+fn one_registration_serves_each_project_with_its_own_allowance() {
+    let root = Folder::new("once");
+    let config = root.0.join("config");
+    let (a, b, none) = (root.0.join("alpha"), root.0.join("beta"), root.0.join("empty"));
+    for dir in [&a, &b, &none] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    specpnt(&a, &["init", "--name", "alpha"]);
+    specpnt(&b, &["init", "--name", "beta"]);
+    specpnt(
+        &a,
+        &[
+            "document",
+            "set",
+            "vision",
+            "--title",
+            "Vision",
+            "--body",
+            "Alpha's own words.",
+        ],
+    );
+    specpnt(
+        &b,
+        &[
+            "document",
+            "set",
+            "vision",
+            "--title",
+            "Vision",
+            "--body",
+            "Beta's own words.",
+        ],
+    );
+    let key = |project: &Path| {
+        let spec = fs::canonicalize(project.join("spec")).unwrap();
+        let spec = spec.to_string_lossy().replace('\\', "/");
+        spec.strip_prefix("//?/").unwrap_or(&spec).to_string()
+    };
+    fs::create_dir_all(config.join("specpnt")).unwrap();
+    fs::write(
+        config.join("specpnt/allow.ini"),
+        format!("[spec {}]\nallow = content write push\n", key(&a)),
+    )
+    .unwrap();
+    // The one registration: the same command wherever it starts.
+    let registration = ["mcp", "--allow-content", "--allow-write", "--allow-push"];
+    let serve = |folder: &Path| -> String {
+        let mut child = confined(env!("CARGO_BIN_EXE_specpnt"))
+            .current_dir(folder)
+            .env_remove("SPECPNT_SPEC")
+            .env("SPECPNT_TEST_OS_HOME", &config)
+            .args(registration)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                concat!(
+                    r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+                    "\n",
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"show","arguments":{"key":"vision"}}}"#,
+                    "\n",
+                    r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_document","arguments":{"slug":"vision","title":"Vision","body":"Changed.","message":"m"}}}"#,
+                    "\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+    // Alpha allows content and write: it reads and changes its own spec,
+    // and push, with no remote, is withheld and said.
+    let deep = a.join("src/deep");
+    fs::create_dir_all(&deep).unwrap();
+    let alpha = serve(&deep);
+    assert!(
+        alpha.contains("Alpha's own words.") && !alpha.contains("Beta's"),
+        "{alpha}"
+    );
+    assert!(alpha.contains("push") && alpha.contains("no remote"), "{alpha}");
+    // Beta allows nothing: the same registration reads and changes nothing.
+    let beta = serve(&b);
+    assert!(
+        !beta.contains("own words.") && beta.contains("not allowed for this spec"),
+        "{beta}"
+    );
+    let shown = specpnt(&b, &["show", "vision"]);
+    assert!(
+        shown.contains("Beta's own words.") && !shown.contains("Changed."),
+        "{shown}"
+    );
+    // No spec here or above: it starts and names `specpnt init`.
+    let empty = serve(&none);
+    assert!(empty.contains("specpnt init"), "{empty}");
 }
 
 /// The operation table, the MCP manifest and the CLI's `--help` agree
@@ -1042,14 +1170,21 @@ fn an_allowance_without_the_launch_flag_grants_nothing() {
         "{reply}"
     );
 
-    let write = serve(&project, &["--allow-write"], &env, &show);
-    assert!(!write.status.success());
-    assert!(write.stdout.is_empty());
-    let error = String::from_utf8_lossy(&write.stderr);
+    // A launch flag the spec does not allow is withheld, not a refusal to
+    // start (A19, MCP-016): the instructions say so, and a write is refused.
+    let initialize = serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                                        "params": {"protocolVersion": "2025-11-25"}});
+    let area = call(2, "edit_area", serde_json::json!({"code": "X", "title": "t"}));
+    let write = serve(&project, &["--allow-write"], &env, &[initialize, area]);
+    assert!(write.status.success(), "{}", String::from_utf8_lossy(&write.stderr));
+    let answers = replies(&write);
+    let instructions = answers[0]["result"]["instructions"].as_str().unwrap();
     assert!(
-        error.contains("--allow-write") && error.contains("specpnt config set"),
-        "{error}"
+        instructions.contains("write granted at launch but not allowed for this spec")
+            && instructions.contains("specpnt config set"),
+        "{instructions}"
     );
+    assert_eq!(answers[1]["result"]["isError"], true, "{}", answers[1]);
 
     // With both halves for write too, it starts.
     allow(&config, &project, "content,write");

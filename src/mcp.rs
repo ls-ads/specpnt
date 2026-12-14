@@ -88,6 +88,9 @@ pub struct Server {
     /// names only by their last part (MCP-015): an absolute path tells an
     /// agent where the person keeps things, and nothing it needs.
     folders: Vec<(String, String)>,
+    /// Powers granted at launch but not given here, each with why and how
+    /// the person allows it (A19, MCP-016).
+    withheld: Vec<String>,
 }
 
 /// The server's own folders, each with the name an answer gives it, spelt
@@ -200,6 +203,7 @@ impl Server {
             missing: String::new(),
             powers,
             folders,
+            withheld: Vec::new(),
         }
     }
 
@@ -213,11 +217,24 @@ impl Server {
             missing: hide_in(&missing, &folders),
             powers: Powers::default(),
             folders,
+            withheld: Vec::new(),
         }
+    }
+
+    /// Say in the instructions which launch powers this spec does not give.
+    pub fn withheld(&mut self, withheld: Vec<String>) {
+        self.withheld = withheld;
     }
 
     fn instructions(&self) -> String {
         match self.spec {
+            Some(_) if !self.withheld.is_empty() => {
+                format!(
+                    "{}\n\nWithheld: {}.",
+                    instructions(self.powers),
+                    self.withheld.join(". ")
+                )
+            }
             Some(_) => instructions(self.powers),
             None => format!("{INSTRUCTIONS}\n\nNo spec is open: {}", self.missing),
         }

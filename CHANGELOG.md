@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- The MCP server is registered once per machine and serves every project
+  (convention A19): `specpnt install mcp-claude-code` and `mcp-opencode`
+  now print a per-user registration; `--scope project` prints the old
+  per-project form, which keeps working. The launch flags are a ceiling:
+  where a spec's allowance gives less, the server starts with what it
+  gives and its instructions name what was withheld and how to allow it,
+  instead of refusing to start. A push power on a spec with no remote is
+  withheld the same way.
+
 - Released as the one alpha, `v0.1.0-alpha`, rebuilt and published over the
   last whenever CI passes on `main`. `specpnt --version` now names the
   commit and date of the build.
