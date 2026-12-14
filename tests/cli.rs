@@ -1318,7 +1318,10 @@ fn an_allowance_without_the_launch_flag_grants_nothing() {
     assert!(write.status.success(), "{}", String::from_utf8_lossy(&write.stderr));
     let answers = replies(&write);
     let instructions = answers[0]["result"]["instructions"].as_str().unwrap();
-    assert!(instructions.contains("write denied by the person for this spec"), "{instructions}");
+    assert!(
+        instructions.contains("write denied by the person for this spec"),
+        "{instructions}"
+    );
     assert_eq!(answers[1]["result"]["isError"], true, "{}", answers[1]);
 }
 
