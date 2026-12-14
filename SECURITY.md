@@ -22,10 +22,13 @@ Only the newest release gets security fixes.
 - **No network of its own.** specpnt contacts nothing itself. `git` runs
   only to commit and, when asked, to push; `gh` runs only for
   `--create-remote`.
-- **Agents get only what you grant.** Over MCP an agent reads and proposes.
-  Every other power (content, write, accept, push) needs both the flag at
-  launch and your allowance in `allow.ini`, in the per-user folder the
-  operating system reports; no environment variable moves it.
+- **Agents read only what you grant.** Over MCP, and as a script running
+  the CLI, an agent may write, accept and push by default (convention
+  A20), unless you deny it with `--deny-POWER` at launch or `deny` in
+  `allow.ini`; no agent can lift a denial. Reading the spec's text needs
+  both the `--allow-content` flag and your allowance in `allow.ini`, in
+  the per-user folder the operating system reports; no environment
+  variable moves it.
 - **Your work stays yours.** Anything you wrote text of is changed only by
   you, at a terminal or in the viewer: no agent over MCP, under any power,
   and no script running the CLI, can give it new text, move it back in

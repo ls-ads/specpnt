@@ -31,7 +31,14 @@ pub struct Entry {
     /// The spec folder, with forward slashes.
     pub spec: String,
     pub allow: Vec<String>,
+    /// Powers on by default that the person turned off for this spec
+    /// (convention A20). No agent lifts them.
+    pub deny: Vec<String>,
 }
+
+/// The powers an agent has without any grant (convention A20). Content is
+/// not among them: it is granted by the launch flag and the allowance.
+pub const ON_BY_DEFAULT: &[&str] = &["write", "accept", "push"];
 
 /// The OS's per-user config folder for specpnt, ignoring every
 /// environment variable. It fails closed: when the operating system gives
@@ -252,6 +259,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>> {
             entries.push(Entry {
                 spec: section_target(section.trim()).map_err(|e| anyhow!("line {}: {e}", n + 1))?,
                 allow: Vec::new(),
+                deny: Vec::new(),
             });
             continue;
         }
@@ -261,10 +269,23 @@ pub fn parse(text: &str) -> Result<Vec<Entry>> {
         let Some(entry) = entries.last_mut() else {
             bail!("line {}: `{}` comes before any `[spec folder]`", n + 1, name.trim());
         };
-        if name.trim() != "allow" {
-            bail!("line {}: the only setting is `allow`", n + 1);
-        }
+        let deny = match name.trim() {
+            "allow" => false,
+            "deny" => true,
+            _ => bail!("line {}: the settings are `allow` and `deny`", n + 1),
+        };
         for power in value.split([' ', ',']).filter(|p| !p.is_empty()) {
+            if deny {
+                if !ON_BY_DEFAULT.contains(&power) {
+                    bail!(
+                        "line {}: `{power}` is not a power to deny: {}",
+                        n + 1,
+                        ON_BY_DEFAULT.join(", ")
+                    );
+                }
+                entry.deny.push(power.to_string());
+                continue;
+            }
             if !POWERS.contains(&power) {
                 bail!("line {}: `{power}` is not a power: {}", n + 1, POWERS.join(", "));
             }
@@ -302,6 +323,9 @@ fn write_to(path: &Path, entries: &[Entry]) -> Result<()> {
     );
     for e in entries {
         text.push_str(&format!("\n[spec {}]\nallow = {}\n", e.spec, e.allow.join(" ")));
+        if !e.deny.is_empty() {
+            text.push_str(&format!("deny = {}\n", e.deny.join(" ")));
+        }
     }
     fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
 }
@@ -328,8 +352,38 @@ pub fn missing(spec: &Path, granted: &[&str]) -> Result<Vec<String>> {
 }
 
 /// Set the powers allowed for a spec: the list given is the whole allowance.
+/// The powers on by default that the person denied for this spec.
+pub fn denied(spec: &Path) -> Result<Vec<String>> {
+    let entries = load()?;
+    Ok(find(&entries, spec).map(|e| e.deny.clone()).unwrap_or_default())
+}
+
 pub fn set(spec: &Path, allow: &[String]) -> Result<Entry> {
     set_in(&path()?, spec, allow)
+}
+
+/// Set what this spec denies, replacing what it denied (`none` for nothing).
+pub fn set_denied(spec: &Path, deny: &[String]) -> Result<Entry> {
+    let file = path()?;
+    for power in deny.iter().filter(|p| *p != "none") {
+        if !ON_BY_DEFAULT.contains(&power.as_str()) {
+            bail!("`{power}` is not a power to deny: {}", ON_BY_DEFAULT.join(", "));
+        }
+    }
+    let mut entries = load_from(&file)?;
+    let key = key(spec);
+    if !entries.iter().any(|e| same(&e.spec, &key)) {
+        entries.push(Entry {
+            spec: key.clone(),
+            allow: Vec::new(),
+            deny: Vec::new(),
+        });
+    }
+    let entry = entries.iter_mut().find(|e| same(&e.spec, &key)).expect("just added");
+    entry.deny = deny.iter().filter(|p| *p != "none").cloned().collect();
+    let entry = entry.clone();
+    write_to(&file, &entries)?;
+    Ok(entry)
 }
 
 fn set_in(file: &Path, spec: &Path, allow: &[String]) -> Result<Entry> {
@@ -346,6 +400,7 @@ fn set_in(file: &Path, spec: &Path, allow: &[String]) -> Result<Entry> {
             entries.push(Entry {
                 spec: key,
                 allow: Vec::new(),
+                deny: Vec::new(),
             });
             entries.last_mut().expect("just pushed")
         }

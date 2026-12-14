@@ -203,15 +203,24 @@ enum Command {
         /// Let the agent receive the spec's text (also allowed per user: `specpnt config set`).
         #[arg(long)]
         allow_content: bool,
-        /// Let the agent change or remove what exists, revert and apply (also allowed per user).
+        /// Write is on by default (convention A20): accepted, and changes nothing.
         #[arg(long)]
         allow_write: bool,
-        /// Let the agent accept requirements and decisions and mark what the owner said (also allowed per user).
+        /// Accept is on by default (convention A20): accepted, and changes nothing.
         #[arg(long)]
         allow_accept: bool,
-        /// Let the agent push the spec repository.
+        /// Push is on by default (convention A20): accepted, and changes nothing.
         #[arg(long)]
         allow_push: bool,
+        /// Turn off changing or removing what exists, reverting and applying.
+        #[arg(long)]
+        deny_write: bool,
+        /// Turn off accepting requirements and decisions and marking what the owner said.
+        #[arg(long)]
+        deny_accept: bool,
+        /// Turn off pushing the spec repository.
+        #[arg(long)]
+        deny_push: bool,
     },
     /// Per-user setup outside any project: which specs let an agent's powers take effect.
     #[command(subcommand)]
@@ -226,11 +235,17 @@ enum ConfigCommand {
     List,
     /// What one spec allows (default: the spec here).
     Show { spec: Option<PathBuf> },
-    /// Allow agent powers on a spec: content, write, accept. Asks you to type the project's name.
+    /// Allow content for agents on a spec, or deny a power that is on by default (write, accept, push).
+    /// Asks you to type the project's name.
+    #[command(group = clap::ArgGroup::new("change").required(true).multiple(true).args(["allow", "deny"]))]
     Set {
         spec: Option<PathBuf>,
-        #[arg(long, value_delimiter = ',', required = true, value_parser = ["content", "write", "accept", "push", "none"])]
-        allow: Vec<String>,
+        /// The whole allowance: content (write, accept and push are on by default); `none` for nothing.
+        #[arg(long, value_delimiter = ',', value_parser = ["content", "write", "accept", "push", "none"])]
+        allow: Option<Vec<String>>,
+        /// The whole list of powers turned off for agents on this spec; `none` to turn none off.
+        #[arg(long, value_delimiter = ',', value_parser = ["write", "accept", "push", "none"])]
+        deny: Option<Vec<String>>,
     },
     /// Stop allowing agent powers on a spec.
     Remove {
@@ -575,7 +590,19 @@ fn main() -> ExitCode {
 fn open(args: &Args, actor: &str) -> Result<Spec> {
     let cwd = std::env::current_dir()?;
     let actor = if actor == "cli" { spec::cli_actor() } else { actor };
-    Spec::open(Home::find(args.spec.as_deref(), &cwd)?, actor)
+    let mut spec = Spec::open(Home::find(args.spec.as_deref(), &cwd)?, actor)?;
+    // A script running the CLI is held to what the person denied for this
+    // spec, as an agent over MCP is (convention A20); the person at a
+    // terminal is not.
+    if actor == "cli:script"
+        && let Ok(denied) = allow::denied(&spec.home.dir)
+    {
+        let off = |power: &str| denied.iter().any(|d| d == power);
+        spec.write_power = !off("write");
+        spec.owner_powers = !off("accept");
+        spec.push_power = !off("push");
+    }
+    Ok(spec)
 }
 
 fn read_text(path: &Path) -> Result<String> {
@@ -1204,9 +1231,12 @@ fn run(args: Args) -> Result<ExitCode> {
         Command::Config(command) => config(&args, command, json_out),
         Command::Mcp {
             allow_content,
-            allow_write,
-            allow_accept,
-            allow_push,
+            allow_write: _,
+            allow_accept: _,
+            allow_push: _,
+            deny_write,
+            deny_accept,
+            deny_push,
         } => {
             // With no spec found, start anyway and let every tool say to
             // run `specpnt init` (convention A17): no powers apply, and
@@ -1228,59 +1258,63 @@ fn run(args: Args) -> Result<ExitCode> {
                     return Ok(ExitCode::SUCCESS);
                 }
             };
-            // Co-grant (convention 8.3): a power is honoured only when the
-            // person also allowed it for this spec, outside the project.
-            // Otherwise refuse to start rather than drop it (8.5).
-            let granted: Vec<&str> = [
-                ("content", *allow_content),
-                ("write", *allow_write),
-                ("accept", *allow_accept),
-                ("push", *allow_push),
-            ]
-            .iter()
-            .filter(|(_, on)| *on)
-            .map(|(p, _)| *p)
-            .collect();
-            // The launch flags are a ceiling, the allowance for this spec
-            // decides (A19, MCP-016): one registration serves every
-            // project, so a spec that allows less is served with less, and
-            // the instructions say what was withheld and how to allow it.
+            // Write, accept and push are on unless denied, at launch or by
+            // the person for this spec; content is granted by the launch
+            // flag and the allowance together (convention A20, A19). A power
+            // that cannot be given here is withheld and said, never dropped
+            // silently; one registration serves every project, so it does
+            // not stop the server.
             let mut withheld: Vec<String> = Vec::new();
-            let missing = match allow::missing(&spec.home.dir, &granted) {
-                Ok(missing) => missing,
+            let (allowed, denied) = match allow::load() {
+                Ok(entries) => {
+                    let entry = allow::find(&entries, &spec.home.dir);
+                    (
+                        entry.map(|e| e.allow.clone()).unwrap_or_default(),
+                        entry.map(|e| e.deny.clone()).unwrap_or_default(),
+                    )
+                }
                 Err(_) => {
-                    withheld.push(format!(
-                        "{} granted at launch, but the person's allowance file could not be read, so none is \
-                         given here: the person checks it with `specpnt config show`",
-                        granted.join(", ")
-                    ));
-                    granted.iter().map(|p| p.to_string()).collect()
+                    // A denial that cannot be read is not lifted: nothing is on.
+                    withheld.push(
+                        "the person's allowance file could not be read, so no power is given here: the person \
+                         checks it with `specpnt config show`"
+                            .into(),
+                    );
+                    (Vec::new(), allow::ON_BY_DEFAULT.iter().map(|p| p.to_string()).collect())
                 }
             };
-            if !missing.is_empty() && withheld.is_empty() {
-                let wanted: Vec<&str> = granted
-                    .iter()
-                    .copied()
-                    .filter(|p| *p != "push" || missing.iter().any(|m| m == p))
-                    .collect();
-                withheld.push(format!(
-                    "{} granted at launch but not allowed for this spec, so not given here: the person allows \
-                     {} with `specpnt config set spec --allow {}` in the project (they type its name)",
-                    missing.join(", "),
-                    if missing.len() == 1 { "it" } else { "them" },
-                    wanted.join(",")
-                ));
+            let denied_here = |power: &str| denied.iter().any(|d| d == power);
+            let flag_denied = |power: &str| match power {
+                "write" => *deny_write,
+                "accept" => *deny_accept,
+                _ => *deny_push,
+            };
+            let content = *allow_content && allowed.iter().any(|a| a == "content");
+            if *allow_content && !content && withheld.is_empty() {
+                withheld.push(
+                    "content granted at launch but not allowed for this spec, so not given here: the person \
+                     allows it with `specpnt config set spec --allow content` in the project (they type its name)"
+                        .into(),
+                );
             }
-            let on = |power: &str| granted.contains(&power) && !missing.iter().any(|m| m == power);
+            let by_person: Vec<&str> = allow::ON_BY_DEFAULT
+                .iter()
+                .copied()
+                .filter(|p| denied_here(p) && !flag_denied(p))
+                .collect();
+            if !by_person.is_empty() && !withheld.iter().any(|w| w.contains("could not be read")) {
+                withheld.push(format!("{} denied by the person for this spec", by_person.join(", ")));
+            }
+            let on = |power: &str| !flag_denied(power) && !denied_here(power);
             let mut push = on("push");
             if push && git::remote_url(&spec.home.dir).is_none() {
                 push = false;
-                withheld.push("push granted, but this spec has no remote, so it is not given here".into());
+                withheld.push("push is on, but this spec has no remote, so it is not given here".into());
             }
             let mut server = mcp::Server::new(
                 spec,
                 mcp::Powers {
-                    content: on("content"),
+                    content,
                     write: on("write"),
                     accept: on("accept"),
                     push,
@@ -1359,7 +1393,7 @@ fn config(args: &Args, command: &ConfigCommand, json_out: bool) -> Result<ExitCo
             );
         }
     };
-    let entry = |e: &allow::Entry| json!({"spec": e.spec, "allow": e.allow});
+    let entry = |e: &allow::Entry| json!({"spec": e.spec, "allow": e.allow, "deny": e.deny});
     match command {
         ConfigCommand::Path => {
             let dir = allow::dir()?;
@@ -1379,12 +1413,38 @@ fn config(args: &Args, command: &ConfigCommand, json_out: bool) -> Result<ExitCo
             let found = allow::find(&entries, &home.dir).cloned().unwrap_or(allow::Entry {
                 spec: allow::key(&home.dir),
                 allow: Vec::new(),
+                deny: Vec::new(),
             });
             show(entry(&found));
         }
-        ConfigCommand::Set { spec, allow: powers } => {
+        ConfigCommand::Set {
+            spec,
+            allow: powers,
+            deny,
+        } => {
             let home = spec_dir(args, spec)?;
             let name = Spec::open(home.clone(), "cli")?.project()?.name;
+            if let Some(deny) = deny {
+                let off: Vec<&String> = deny.iter().filter(|p| *p != "none").collect();
+                if off.is_empty() {
+                    eprintln!(
+                        "Agents on {} will have write, accept and push, as by default.",
+                        home.dir.display()
+                    );
+                } else {
+                    eprintln!(
+                        "Agents on {} will not have {}, whatever they are started with.",
+                        home.dir.display(),
+                        off.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ")
+                    );
+                }
+                if powers.is_none() {
+                    typed_name(&name, "change it", "specpnt config set")?;
+                    show(entry(&allow::set_denied(&home.dir, deny)?));
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
+            let powers = powers.clone().unwrap_or_default();
             // The list is the whole allowance; `none` allows nothing (C4).
             let powers: Vec<String> = powers.iter().filter(|p| *p != "none").cloned().collect();
             if powers.is_empty() {
@@ -1407,6 +1467,9 @@ fn config(args: &Args, command: &ConfigCommand, json_out: bool) -> Result<ExitCo
                 );
             }
             typed_name(&name, "allow it", "specpnt config set")?;
+            if let Some(deny) = deny {
+                allow::set_denied(&home.dir, deny)?;
+            }
             show(entry(&allow::set(&home.dir, &powers)?));
         }
         ConfigCommand::Remove { spec, yes } => {

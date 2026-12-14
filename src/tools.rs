@@ -1117,17 +1117,11 @@ pub fn run(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
     if let Some(power) = power(name)
         && !has(spec, power)
     {
-        bail!(
-            "`{name}` needs --allow-{power}, which the person grants when starting `specpnt mcp` and allows for \
-             this spec with `specpnt config set`"
-        );
+        bail!("`{name}` {}", crate::spec::Spec::power_refusal(power));
     }
     // Matching on text would tell what the text says (convention 8.2).
     if args.get("query").is_some() && !spec.content_power {
-        bail!(
-            "`{name}` with `query` needs --allow-content, which the person grants when starting `specpnt mcp` and \
-             allows for this spec with `specpnt config set`"
-        );
+        bail!("`{name}` with `query` {}", crate::spec::Spec::power_refusal("content"));
     }
     let message = text(args, "message").unwrap_or_default();
     let value = if !tool.write {
@@ -1164,10 +1158,7 @@ pub fn run(spec: &mut Spec, name: &str, args: &Value) -> Result<Value> {
                 }
                 let push = flag(args, "push").unwrap_or(false);
                 if push && !spec.push_power {
-                    bail!(
-                        "`{name}` with `push` needs --allow-push, which the person grants when starting `specpnt mcp` \
-                         and allows for this spec with `specpnt config set`"
-                    );
+                    bail!("`{name}` with `push` {}", crate::spec::Spec::power_refusal("push"));
                 }
                 spec.refresh()?;
                 let files = spec.render(take_over, force)?;

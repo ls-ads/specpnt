@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Write, accept and push are on by default for an agent over MCP and for a
+  script running the CLI (convention A20); content still needs both the
+  `--allow-content` flag and the spec's allowance. `--deny-write`,
+  `--deny-accept` and `--deny-push` at launch, or `specpnt config set spec
+  --deny ...` at a terminal, turn one off, and no agent can lift a denial.
+  `--allow-write`, `--allow-accept` and `--allow-push` are still accepted
+  and change nothing. Nothing an agent may do replaces what the person
+  wrote or decided.
+
 - The MCP server is registered once per machine and serves every project
   (convention A19): `specpnt install mcp-claude-code` and `mcp-opencode`
   now print a per-user registration; `--scope project` prints the old

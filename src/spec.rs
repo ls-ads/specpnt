@@ -1035,15 +1035,33 @@ impl Spec {
         })
     }
 
+    /// Why a call is refused for a power it lacks, in one sentence (MCP-011).
+    /// Content is granted by the person; the others are on by default and off
+    /// only where the person denied them (convention A20).
+    pub fn power_refusal(power: &str) -> String {
+        if power == "content" {
+            "needs --allow-content, which the person grants when starting `specpnt mcp` and allows for this spec \
+         with `specpnt config set spec --allow content`"
+                .to_string()
+        } else {
+            format!(
+                "needs {power}, which is on by default but denied here: the person turned it off with \
+             --deny-{power} or `specpnt config set spec --deny {power}`{}, and can do it themselves at a terminal \
+             or in the viewer",
+                if power == "push" {
+                    ", or the spec has no remote"
+                } else {
+                    ""
+                }
+            )
+        }
+    }
+
     fn owner_only(&self, what: &str) -> Result<()> {
         if self.owner_powers {
             Ok(())
         } else {
-            bail!(
-                "{what} is the owner's call, and needs --allow-accept, which the person grants when starting \
-                 `specpnt mcp` and allows for this spec with `specpnt config set`. Ask them: they can also do it \
-                 at a terminal with `specpnt`, or in the viewer"
-            )
+            bail!("{what} is the owner's call, and {}", Self::power_refusal("accept"))
         }
     }
 
@@ -1817,11 +1835,7 @@ impl Spec {
         // (audit 8).
         if self.guarded() && self.persons(DECISION, &d.id)? {
             if !self.write_power {
-                bail!(
-                    "a note on the person's {} needs --allow-write, which the person grants when starting \
-                     `specpnt mcp` and allows for this spec with `specpnt config set`",
-                    d.id
-                );
+                bail!("a note on the person's {} {}", d.id, Self::power_refusal("write"));
             }
             if given && date != time::today() {
                 bail!("a note on the person's {} is dated today, the day it is written", d.id);

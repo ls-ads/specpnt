@@ -55,8 +55,9 @@ fn instructions(powers: Powers) -> String {
     format!(
         "{INSTRUCTIONS}\n\nPowers: content (receive the spec's text: show, search, export, and text in every \
          result), write (change or remove what exists, build, propose, drop, revert, apply), accept (the owner's \
-         decisions), push. Without them you see ids, statuses and counts, and may add proposed requirements, \
-         decisions and notes. Granted here: {}. Only the person grants more, when starting the server.",
+         decisions), push. Write, accept and push are on unless the person denies them; content only when the \
+         person grants it. Without content you see ids, statuses and counts. Granted here: {}. Only the person \
+         grants or denies powers, outside the conversation.",
         if granted.is_empty() {
             "none".to_string()
         } else {
@@ -494,9 +495,9 @@ mod tests {
         server.answer(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
             "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "Claude Code"}}}));
         assert_eq!(server.spec.as_ref().unwrap().actor, "mcp:Claude-Code");
-        // Without powers: no changes to what exists, and no text back.
+        // With every power denied: no changes to what exists, and no text back.
         let (text, failed) = call(&mut server, "add_area", json!({"code": "NAV", "title": "keys"}));
-        assert!(failed && text.contains("--allow-write"), "{text}");
+        assert!(failed && text.contains("--deny-write"), "{text}");
         let (text, failed) = call(
             &mut server,
             "add_requirement",
@@ -509,9 +510,9 @@ mod tests {
         let (text, failed) = call(&mut server, "show", json!({"key": "SAFE-001"}));
         assert!(failed && text.contains("--allow-content"), "{text}");
         let (text, failed) = call(&mut server, "accept", json!({"ids": ["SAFE-001"]}));
-        assert!(failed && text.contains("--allow-accept"), "{text}");
+        assert!(failed && text.contains("--deny-accept"), "{text}");
         let (text, failed) = call(&mut server, "sync", json!({"push": true}));
-        assert!(failed && text.contains("--allow-write"), "{text}");
+        assert!(failed && text.contains("--deny-write"), "{text}");
         let (text, failed) = call(&mut server, "list_requirements", json!({"query": "Keep"}));
         assert!(failed && text.contains("--allow-content"), "{text}");
         // A person's files are theirs to replace, whatever was granted.
@@ -629,7 +630,7 @@ mod tests {
             ),
         ] {
             let (text, failed) = call(&mut server, name, arguments);
-            assert!(failed && text.contains("--allow-write"), "{name}: {text}");
+            assert!(failed && text.contains("--deny-write"), "{name}: {text}");
         }
         let (text, failed) = call(&mut server, "add_decision", json!({"title": "Use SQLite"}));
         assert!(!failed, "{text}");
@@ -646,7 +647,7 @@ mod tests {
             },
         );
         let (text, failed) = call(&mut writer, "sync", json!({"push": true}));
-        assert!(failed && text.contains("--allow-push"), "{text}");
+        assert!(failed && text.contains("--deny-push"), "{text}");
         std::fs::remove_dir_all(project).ok();
     }
 
@@ -733,12 +734,15 @@ mod tests {
         let mut server = Server::new(new_spec(&project), Powers::default());
         for (name, arguments, flag) in [
             ("show", json!({"key": "vision"}), "--allow-content"),
-            ("add_area", json!({"code": "NAV", "title": "keys"}), "--allow-write"),
-            ("accept", json!({"ids": "SAFE-001"}), "--allow-accept"),
+            ("add_area", json!({"code": "NAV", "title": "keys"}), "--deny-write"),
+            ("accept", json!({"ids": "SAFE-001"}), "--deny-accept"),
         ] {
             let (text, failed) = call(&mut server, name, arguments);
             assert!(failed, "{name}: {text}");
-            assert!(text.contains(flag) && text.contains("`specpnt config set`"), "{text}");
+            assert!(
+                text.contains(flag) && text.contains("`specpnt config set spec"),
+                "{text}"
+            );
             let sentences = text.trim_end_matches('.').matches(". ").count();
             assert_eq!(sentences, 0, "one sentence: {text}");
             assert!(!text.contains('\n'), "{text}");

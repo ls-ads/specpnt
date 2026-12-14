@@ -52,15 +52,17 @@ Next, see [the command line](docs/cli.md) for the rest of the commands.
 ## For agents
 
 ```sh
-specpnt install mcp-claude-code          # prints the one registration, and the allowance per project
+specpnt install mcp-claude-code          # prints the one registration, and how to allow content per project
 ```
 
-Register it once: it serves every project, opening the spec at or above the folder it starts in. An agent with no powers sees ids, statuses and counts, and may propose requirements, decisions and notes. Each power is granted with a flag on `specpnt mcp` and allowed for the spec with `specpnt config set`:
+Register it once: it serves every project, opening the spec at or above the folder it starts in. Write, accept and push are on by default; content is granted by the person. Each power can be turned off with `--deny-POWER` at launch or `specpnt config set spec --deny POWER`, and no agent can turn it back on:
 
-- content: read the spec's text (`--allow-content`)
-- write: change or remove what agents wrote, build, drop, revert, apply, sync (`--allow-write`)
-- accept: the owner's decisions (`--allow-accept`)
-- push: push the spec's repository (`--allow-push`)
+- content: read the spec's text (`--allow-content` and `specpnt config set spec --allow content`)
+- write: change or remove what agents wrote, build, drop, revert, apply, sync (on)
+- accept: the owner's decisions (on)
+- push: push the spec's repository (on, where it has a remote)
+
+Under every power, what you wrote or decided stays yours.
 
 The command line and the MCP server offer the same operations. [docs/agents.md](docs/agents.md) explains the powers, the guard on the person's work, and how revisions record who made them.
 

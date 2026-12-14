@@ -1,10 +1,10 @@
 //! How to point an agent harness at a spec: printed, for the person to run
 //! or paste. specpnt changes no harness's configuration itself.
 //!
-//! With powers, both halves are printed together (convention 4, MCP-005):
-//! the per-user allowance, which asks the person to type the project's
-//! name, and the launch flags. Content is granted by default, so an agent
-//! can read what it proposes against (D-009).
+//! Content's two halves are printed together (convention 4, MCP-005): the
+//! per-user allowance, which asks the person to type the project's name,
+//! and the launch flag, so an agent can read what it proposes against
+//! (D-009). Write, accept and push are on by default (convention A20).
 
 use anyhow::{Result, bail};
 
@@ -27,59 +27,55 @@ pub fn snippet_for(target: &str, scope: Scope) -> Result<String> {
     Ok(match (target, scope) {
         ("mcp-claude-code", Scope::User) => {
             "# Register the server once: it serves every project, opening the spec/ at or\n\
-# above the folder it starts in. The flags are the most it may have.\n\
-claude mcp add --scope user specpnt -- specpnt mcp --allow-content --allow-write\n\
+# above the folder it starts in. Write, accept and push are on by default.\n\
+claude mcp add --scope user specpnt -- specpnt mcp --allow-content\n\
 #\n\
-# Then, in each project whose spec an agent may read and change, allow the powers\n\
-# for that spec (you type the project's name). A spec not allowed gets none:\n\
-specpnt config set spec --allow content,write\n\
+# Then, in each project whose spec's text an agent may read, allow content for that\n\
+# spec (you type the project's name). Elsewhere it sees ids, statuses and counts:\n\
+specpnt config set spec --allow content\n\
 #\n\
-# To let the agent accept what you agree to in chat as well, add accept to both\n\
-# (`--allow` is the whole list, so name every power):\n\
-#   ... specpnt mcp --allow-content --allow-write --allow-accept\n\
-#   specpnt config set spec --allow content,write,accept\n\
+# To turn a power off for one spec: specpnt config set spec --deny accept\n\
 # For one project only: specpnt install mcp-claude-code --scope project\n"
                 .to_string()
         }
         ("mcp-claude-code", Scope::Project) => "# Run both in the project folder: the server finds spec/ from there.\n\
-# 1. Allow these powers for agents on this spec (you type the project's name):\n\
-specpnt config set spec --allow content,write\n\
-# 2. Register the server with the same powers:\n\
-claude mcp add --scope project specpnt -- specpnt mcp --allow-content --allow-write\n\
+# Write, accept and push are on by default; content is granted by both lines.\n\
+# 1. Allow content for agents on this spec (you type the project's name):\n\
+specpnt config set spec --allow content\n\
+# 2. Register the server:\n\
+claude mcp add --scope project specpnt -- specpnt mcp --allow-content\n\
 #\n\
-# To let the agent accept what you agree to in chat as well, add accept to both\n\
-# (`--allow` is the whole list, so name every power):\n\
-#   specpnt config set spec --allow content,write,accept\n\
-#   ... specpnt mcp --allow-content --allow-write --allow-accept\n\
-# Without powers it sees ids, statuses and counts and may only propose:\n\
+# To turn a power off: specpnt config set spec --deny accept, or --deny-accept at launch.\n\
+# Without content it sees ids, statuses and counts:\n\
 #   claude mcp add --scope project specpnt -- specpnt mcp\n"
             .to_string(),
         ("mcp-opencode", Scope::User) => {
             r#"# Register the server once, in ~/.config/opencode/opencode.json: it serves every
-# project, opening the spec/ at or above the folder it starts in. The flags are
-# the most it may have.
+# project, opening the spec/ at or above the folder it starts in. Write, accept
+# and push are on by default.
 {
   "mcp": {
-    "specpnt": { "type": "local", "command": ["specpnt", "mcp", "--allow-content", "--allow-write"], "enabled": true }
+    "specpnt": { "type": "local", "command": ["specpnt", "mcp", "--allow-content"], "enabled": true }
   }
 }
-# Then, in each project whose spec an agent may read and change, allow the powers
-# for that spec (you type the project's name). A spec not allowed gets none:
-specpnt config set spec --allow content,write
+# Then, in each project whose spec's text an agent may read, allow content for that
+# spec (you type the project's name). Elsewhere it sees ids, statuses and counts:
+specpnt config set spec --allow content
 # For one project only: specpnt install mcp-opencode --scope project
 "#
             .to_string()
         }
         ("mcp-opencode", Scope::Project) => {
-            r#"# 1. Allow these powers for agents on this spec (you type the project's name):
-specpnt config set spec --allow content,write
+            r#"# Write, accept and push are on by default; content is granted by both steps.
+# 1. Allow content for agents on this spec (you type the project's name):
+specpnt config set spec --allow content
 # 2. In opencode.json, beside the project's spec/ folder:
 {
   "mcp": {
-    "specpnt": { "type": "local", "command": ["specpnt", "mcp", "--allow-content", "--allow-write"], "enabled": true }
+    "specpnt": { "type": "local", "command": ["specpnt", "mcp", "--allow-content"], "enabled": true }
   }
 }
-# Without powers, use ["specpnt", "mcp"]: the agent sees ids, statuses and counts and may only propose.
+# Without content, use ["specpnt", "mcp"]: the agent sees ids, statuses and counts.
 "#
             .to_string()
         }
@@ -116,7 +112,12 @@ mod tests {
         use super::Scope;
         let claude = super::snippet_for("mcp-claude-code", Scope::User).unwrap();
         assert!(
-            claude.contains("claude mcp add --scope user specpnt -- specpnt mcp --allow-content --allow-write"),
+            claude.contains("claude mcp add --scope user specpnt -- specpnt mcp --allow-content\n"),
+            "{claude}"
+        );
+        // A20: no allowance step for write, accept or push, which are on.
+        assert!(
+            !claude.contains("--allow-write") && !claude.contains("content,write"),
             "{claude}"
         );
         assert!(!claude.contains("claude mcp add --scope project"), "{claude}");
@@ -124,6 +125,7 @@ mod tests {
         assert!(opencode.contains("~/.config/opencode/opencode.json"), "{opencode}");
         for text in [&claude, &opencode] {
             assert!(text.contains("once") && text.contains("each project"), "{text}");
+            assert!(text.contains("on by default"), "{text}");
         }
         let project = super::snippet_for("mcp-claude-code", Scope::Project).unwrap();
         assert!(project.contains("claude mcp add --scope project specpnt"), "{project}");
@@ -137,7 +139,7 @@ mod tests {
     fn the_snippet_grants_whole_lists() {
         let text = super::snippet("mcp-claude-code").unwrap();
         for line in text.lines().filter(|l| l.contains("config set")) {
-            assert!(line.contains("content,write"), "{line}");
+            assert!(line.contains("--allow content") || line.contains("--deny"), "{line}");
         }
     }
 

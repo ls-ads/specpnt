@@ -741,20 +741,155 @@ fn one_registration_serves_each_project_with_its_own_allowance() {
         "{alpha}"
     );
     assert!(alpha.contains("push") && alpha.contains("no remote"), "{alpha}");
-    // Beta allows nothing: the same registration reads and changes nothing.
+    // Beta has set nothing: the same registration gets the defaults there
+    // (A20): it writes to beta's own spec but reads no text, and alpha's
+    // spec is not touched from beta.
+    let alpha_before = specpnt(&a, &["show", "vision"]);
     let beta = serve(&b);
     assert!(
         !beta.contains("own words.") && beta.contains("not allowed for this spec"),
         "{beta}"
     );
-    let shown = specpnt(&b, &["show", "vision"]);
-    assert!(
-        shown.contains("Beta's own words.") && !shown.contains("Changed."),
-        "{shown}"
-    );
+    assert!(specpnt(&b, &["show", "vision"]).contains("Changed."));
+    assert_eq!(specpnt(&a, &["show", "vision"]), alpha_before);
     // No spec here or above: it starts and names `specpnt init`.
     let empty = serve(&none);
     assert!(empty.contains("specpnt init"), "{empty}");
+}
+
+/// A20: write, accept and push are on with no flag and no allowance;
+/// content stays off until granted by both. `--deny-POWER` at launch and
+/// `deny` in the person's allowance turn a power off, a launch flag does
+/// not lift the person's denial, no tool reaches the allowance, and the CLI
+/// run by a script is held to the denial too.
+#[test]
+fn write_and_accept_are_on_by_default_and_a_denial_holds() {
+    let root = Folder::new("defaults");
+    let project = root.0.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let config = root.0.join("config");
+    specpnt(&project, &["init", "--name", "demo"]);
+    specpnt(&project, &["area", "add", "SAFE", "--title", "safety"]);
+    for statement in ["One.", "Two.", "Three."] {
+        specpnt(&project, &["req", "add", "SAFE", statement]);
+    }
+    specpnt(
+        &project,
+        &[
+            "document",
+            "set",
+            "vision",
+            "--title",
+            "Vision",
+            "--body",
+            "Secret words.",
+        ],
+    );
+    let env = [("SPECPNT_TEST_OS_HOME", config.as_path())];
+    let initialize = || {
+        serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                           "params": {"protocolVersion": "2025-11-25"}})
+    };
+    let failed = |answer: &serde_json::Value| answer["result"]["isError"] == true;
+
+    // A bare registration: no flag, nothing in the allowance.
+    let bare = replies(&serve(
+        &project,
+        &[],
+        &env,
+        &[
+            initialize(),
+            call(
+                1,
+                "add_area",
+                serde_json::json!({"code": "NAV", "title": "keys", "message": "m"}),
+            ),
+            call(2, "accept", serde_json::json!({"ids": "SAFE-001", "message": "m"})),
+            call(3, "show", serde_json::json!({"key": "vision"})),
+        ],
+    ));
+    let instructions = bare[0]["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Granted here: write, accept"), "{instructions}");
+    assert!(!failed(&bare[1]) && !failed(&bare[2]), "{bare:?}");
+    assert!(
+        failed(&bare[3]) && !bare[3].to_string().contains("Secret words."),
+        "{}",
+        bare[3]
+    );
+    assert!(specpnt(&project, &["show", "SAFE-001"]).contains("accepted"));
+
+    // Denied at launch.
+    let denied = replies(&serve(
+        &project,
+        &["--deny-write", "--deny-accept"],
+        &env,
+        &[
+            initialize(),
+            call(
+                1,
+                "add_area",
+                serde_json::json!({"code": "KEY", "title": "keys", "message": "m"}),
+            ),
+            call(2, "accept", serde_json::json!({"ids": "SAFE-002", "message": "m"})),
+        ],
+    ));
+    assert!(failed(&denied[1]) && failed(&denied[2]), "{denied:?}");
+    assert!(
+        denied[0]["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Granted here: none"),
+        "{denied:?}"
+    );
+
+    // Denied by the person for this spec: a launch flag does not lift it.
+    let dir = config.join("specpnt");
+    fs::create_dir_all(&dir).unwrap();
+    let spec = fs::canonicalize(project.join("spec")).unwrap();
+    let spec = spec.to_string_lossy().replace('\\', "/");
+    let spec = spec.strip_prefix("//?/").unwrap_or(&spec).to_string();
+    fs::write(dir.join("allow.ini"), format!("[spec {spec}]\ndeny = accept\n")).unwrap();
+    let lifted = replies(&serve(
+        &project,
+        &["--allow-accept"],
+        &env,
+        &[
+            initialize(),
+            call(1, "accept", serde_json::json!({"ids": "SAFE-002", "message": "m"})),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        ],
+    ));
+    assert!(failed(&lifted[1]), "{}", lifted[1]);
+    let names: Vec<&str> = lifted[2]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.len() > 30, "{names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("config") || n.contains("allow") || n.contains("deny")),
+        "a tool reaches the allowance: {names:?}"
+    );
+
+    // A script running the CLI is held to the person's denial.
+    let script = confined(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(&project)
+        .env_remove("SPECPNT_SPEC")
+        .env("SPECPNT_TEST_OS_HOME", &config)
+        .args(["accept", "SAFE-003"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!script.status.success(), "{}", String::from_utf8_lossy(&script.stdout));
+    assert!(
+        String::from_utf8_lossy(&script.stderr).contains("denied"),
+        "{}",
+        String::from_utf8_lossy(&script.stderr)
+    );
+    assert!(!specpnt(&project, &["show", "SAFE-003"]).contains("accepted"));
 }
 
 /// The operation table, the MCP manifest and the CLI's `--help` agree
@@ -1170,26 +1305,21 @@ fn an_allowance_without_the_launch_flag_grants_nothing() {
         "{reply}"
     );
 
-    // A launch flag the spec does not allow is withheld, not a refusal to
-    // start (A19, MCP-016): the instructions say so, and a write is refused.
+    // A power the person denied for this spec is withheld, not a refusal
+    // to start (A19, A20): `--allow-write` does not lift it, the
+    // instructions say so, and a write is refused.
+    let dir = config.join("specpnt");
+    let spec = fs::read_to_string(dir.join("allow.ini")).unwrap();
+    fs::write(dir.join("allow.ini"), format!("{spec}deny = write\n")).unwrap();
     let initialize = serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
                                         "params": {"protocolVersion": "2025-11-25"}});
-    let area = call(2, "edit_area", serde_json::json!({"code": "X", "title": "t"}));
+    let area = call(2, "add_area", serde_json::json!({"code": "X", "title": "t"}));
     let write = serve(&project, &["--allow-write"], &env, &[initialize, area]);
     assert!(write.status.success(), "{}", String::from_utf8_lossy(&write.stderr));
     let answers = replies(&write);
     let instructions = answers[0]["result"]["instructions"].as_str().unwrap();
-    assert!(
-        instructions.contains("write granted at launch but not allowed for this spec")
-            && instructions.contains("specpnt config set"),
-        "{instructions}"
-    );
+    assert!(instructions.contains("write denied by the person for this spec"), "{instructions}");
     assert_eq!(answers[1]["result"]["isError"], true, "{}", answers[1]);
-
-    // With both halves for write too, it starts.
-    allow(&config, &project, "content,write");
-    let both = serve(&project, &["--allow-write"], &env, &show);
-    assert!(both.status.success(), "{}", String::from_utf8_lossy(&both.stderr));
 }
 
 /// MCP-009: on a git-backed spec an add over the CLI's --json and over MCP
