@@ -77,18 +77,44 @@ enum Command {
         #[arg(long, value_name = "OWNER/NAME")]
         create_remote: Option<String>,
     },
-    /// Add git to an existing spec, or print setup for an agent harness.
+    /// Register the MCP server with an agent harness, or add git to an existing spec.
+    ///
+    /// `specpnt install mcp-claude-code --run` registers the server once per
+    /// machine. Without `--run` it prints the `claude mcp add` line and
+    /// changes nothing. Write, accept and push are on by default; with
+    /// `--allow-content` it also prints the line you run in each project
+    /// whose spec's text agents may read.
     Install {
-        /// git, mcp-claude-code, mcp-opencode or claude-md.
+        /// mcp-claude-code, mcp-opencode, claude-md or git.
         target: String,
-        #[arg(long)]
-        remote: Option<String>,
-        #[arg(long, value_name = "OWNER/NAME")]
-        create_remote: Option<String>,
-        /// For an agent harness: `user` registers the server once, for every
-        /// project (the default); `project` registers it in this project only.
+        /// `user` registers the server once, for every project (the
+        /// default); `project` registers it in this folder only.
         #[arg(long, value_parser = ["user", "project"], default_value = "user")]
         scope: String,
+        /// Launch flag: let the agent receive the spec's text, where the spec also allows it.
+        #[arg(long)]
+        allow_content: bool,
+        /// Launch flag: turn off changing or removing what exists.
+        #[arg(long)]
+        deny_write: bool,
+        /// Launch flag: turn off accepting and marking what the owner said.
+        #[arg(long)]
+        deny_accept: bool,
+        /// Launch flag: turn off pushing the spec repository.
+        #[arg(long)]
+        deny_push: bool,
+        /// Run the printed `claude mcp add` line instead of printing it.
+        #[arg(long)]
+        run: bool,
+        /// With --run: replace a different specpnt registration at that scope.
+        #[arg(long, requires = "run")]
+        replace: bool,
+        /// For `git`: the remote to add.
+        #[arg(long)]
+        remote: Option<String>,
+        /// For `git`: create a private GitHub repository OWNER/NAME with gh.
+        #[arg(long, value_name = "OWNER/NAME")]
+        create_remote: Option<String>,
     },
     /// The spec at a glance: read order, counts, open decisions, conventions.
     Overview,
@@ -709,6 +735,12 @@ fn run(args: Args) -> Result<ExitCode> {
             remote,
             create_remote,
             scope,
+            allow_content,
+            deny_write,
+            deny_accept,
+            deny_push,
+            run,
+            replace,
         } => {
             if target == "git" {
                 let spec = open(&args, "cli")?;
@@ -739,7 +771,14 @@ fn run(args: Args) -> Result<ExitCode> {
                 } else {
                     install::Scope::User
                 };
-                print!("{}", install::snippet_for(target, scope)?);
+                let launch = install::Launch {
+                    allow_content: *allow_content,
+                    deny: [("write", *deny_write), ("accept", *deny_accept), ("push", *deny_push)]
+                        .into_iter()
+                        .filter_map(|(power, on)| on.then_some(power))
+                        .collect(),
+                };
+                return install_harness(target, scope, &launch, *run, *replace, args.json);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1546,6 +1585,99 @@ fn view(args: &Args) -> Result<ExitCode> {
 /// Said after an init that made no git repository: git is not made unasked
 /// (GIT-001), so the person is told in one line how to add it.
 const NO_GIT_YET: &str = "no git repository was made: add one with `specpnt init --git`, or `specpnt install git`";
+
+/// `install` for an agent harness (convention A21): print the line, or
+/// with `--run` perform exactly it.
+fn install_harness(
+    target: &str,
+    scope: install::Scope,
+    launch: &install::Launch,
+    run: bool,
+    replace: bool,
+    json_out: bool,
+) -> Result<ExitCode> {
+    let snippet = install::snippet_for(target, scope, launch)?;
+    let line = install::claude_line(scope, launch);
+    let report = |result: &str, said: Option<String>| {
+        if json_out {
+            let value = json!({
+                "target": target,
+                "scope": scope.name(),
+                "line": (target == "mcp-claude-code").then(|| line.clone()),
+                "allowance": launch.allowance(),
+                "result": result,
+                "said": said,
+            });
+            println!("{value}");
+        } else {
+            if let Some(said) = &said {
+                println!("{said}");
+            }
+            if result == "printed" {
+                print!("{snippet}");
+            } else if let Some(allowance) = launch.allowance() {
+                println!("To let agents read a spec's text, run this in its project: {allowance}");
+            }
+        }
+    };
+    if !run {
+        report("printed", None);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if target != "mcp-claude-code" {
+        bail!("--run registers with Claude Code only; for {target}, paste what `specpnt install {target}` prints");
+    }
+    let folder = std::env::current_dir()?;
+    match install::run_claude(scope, launch, replace, &folder)? {
+        Ok(ran) => {
+            let args = launch.args().join(" ");
+            let (result, said) = match ran.outcome {
+                install::Outcome::Registered => (
+                    "registered",
+                    format!(
+                        "Registered specpnt with Claude Code at {} scope, as `specpnt {args}`.",
+                        scope.name()
+                    ),
+                ),
+                install::Outcome::Replaced => (
+                    "replaced",
+                    format!(
+                        "Replaced specpnt's registration with Claude Code at {} scope, now `specpnt {args}`.",
+                        scope.name()
+                    ),
+                ),
+                install::Outcome::Unchanged => (
+                    "unchanged",
+                    format!(
+                        "specpnt is already registered with Claude Code at {} scope as `specpnt {args}`; nothing changed.",
+                        scope.name()
+                    ),
+                ),
+            };
+            let said = match ran.shadowed_by {
+                Some(note) => format!("{said} {note}"),
+                None => said,
+            };
+            report(result, Some(said));
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(install::Refused::NoClaude) => {
+            println!("{line}");
+            eprintln!(
+                "error: `claude` was not found on PATH, so nothing was registered; run the line above once Claude Code is installed."
+            );
+            Ok(ExitCode::FAILURE)
+        }
+        Err(install::Refused::Different { existing }) => {
+            eprintln!(
+                "error: specpnt is already registered with Claude Code at {} scope as `{existing}`, not `specpnt {}`; nothing changed (add --replace to replace it).",
+                scope.name(),
+                launch.args().join(" ")
+            );
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
 
 fn print_init(report: &Value, json_out: bool) {
     let no_git = report.get("git").is_none();

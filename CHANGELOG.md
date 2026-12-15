@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `specpnt install mcp-claude-code` is the family's one install command
+  (convention A21): it prints the `claude mcp add` line, or with `--run`
+  performs exactly it. It takes the launch flags as `specpnt mcp` spells
+  them (`--allow-content`, `--deny-write`, `--deny-accept`,
+  `--deny-push`) and `--scope user|project`. An identical registration is
+  left alone, a different one is refused unless `--replace`, and a
+  per-project entry that wins in the current folder is named. It sets no
+  allowance: content's per-spec line is printed for the person to run.
+
 - Write, accept and push are on by default for an agent over MCP and for a
   script running the CLI (convention A20); content still needs both the
   `--allow-content` flag and the spec's allowance. `--deny-write`,

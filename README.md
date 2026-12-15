@@ -51,13 +51,12 @@ Next, see [the command line](docs/cli.md) for the rest of the commands.
 
 ## For agents
 
-Register the MCP server once, for every project:
-
 ```sh
-claude mcp add --scope user specpnt -- specpnt mcp --allow-content
+specpnt install mcp-claude-code --run   # once per machine
+specpnt install mcp-claude-code --run --allow-content   # the same, letting agents read text where a spec allows it
 ```
 
-It works in whatever project the session is in, opening the spec at or above that folder. `specpnt install mcp-claude-code` prints this line, and the opencode form. Write, accept and push are on from the start; content needs a grant. Each power can be turned off with `--deny-POWER` at launch or `specpnt config set spec --deny POWER`, and no agent can turn it back on:
+It registers the server with Claude Code for every project; without `--run` it prints the `claude mcp add` line instead. The server works in whatever project the session is in, opening the spec at or above that folder. Write, accept and push are on from the start; content needs a grant. Each power can be turned off with `--deny-POWER` at launch or `specpnt config set spec --deny POWER`, and no agent can turn it back on:
 
 - content: read the spec's text (`--allow-content` and `specpnt config set spec --allow content`)
 - write: change or remove what agents wrote, build, drop, revert, apply, sync (on)

@@ -92,6 +92,7 @@ fn confined(program: impl AsRef<OsStr>) -> Command {
         .env("SPECPNT_TEST_OS_HOME", &sandbox.home)
         .env("VISUAL", "no-editor-in-tests")
         .env("EDITOR", "no-editor-in-tests")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
         .env_remove("SPECPNT_SPEC");
@@ -1527,4 +1528,177 @@ fn init_asks_gh_for_a_private_remote() {
     assert!(!asked.contains(&"--public"), "{asked:?}");
     let remote = git(&project.join("spec"), &["remote", "get-url", "origin"]);
     assert_eq!(remote.trim(), "https://github.com/owner/demo-spec.git");
+}
+
+/// A stand-in `claude` for `install --run`: it logs each call to
+/// `claude-calls.log` in its home and keeps one registration the way
+/// Claude Code does, in `~/.claude.json` for user scope and `.mcp.json` in
+/// the folder for project scope. Nothing reaches a real Claude Code.
+const STAND_IN_CLAUDE: &str = r#"
+use std::io::Write;
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap();
+    let home = std::path::Path::new(&home);
+    let mut log = std::fs::OpenOptions::new().create(true).append(true)
+        .open(home.join("claude-calls.log")).unwrap();
+    writeln!(log, "{}", args.join(" ")).unwrap();
+    let file = |scope: &str| if scope == "user" { home.join(".claude.json") }
+        else { std::env::current_dir().unwrap().join(".mcp.json") };
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["mcp", "add", "--scope", scope, name, "--", command, rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|a| format!("{a:?}")).collect();
+            let entry = format!("{{\"mcpServers\":{{{name:?}:{{\"type\":\"stdio\",\"command\":{command:?},\"args\":[{}],\"env\":{{}}}}}}}}", rest.join(","));
+            std::fs::write(file(scope), entry).unwrap();
+        }
+        ["mcp", "remove", "--scope", scope, _] => std::fs::write(file(scope), "{\"mcpServers\":{}}").unwrap(),
+        other => { eprintln!("stand-in claude: unexpected {other:?}"); std::process::exit(2) }
+    }
+}
+"#;
+
+/// A21, MCP-018: one install command prints the registration, or with
+/// `--run` performs exactly it; an identical one changes nothing, a
+/// different one is refused unless `--replace`, and a per-project entry
+/// that would win here is named and left alone.
+#[test]
+fn one_install_command_prints_or_registers() {
+    let root = Folder::new("install-run");
+    let (bin, home, work, other) = (
+        root.0.join("bin"),
+        root.0.join("home"),
+        root.0.join("work"),
+        root.0.join("other"),
+    );
+    for dir in [&bin, &home, &work, &other] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(root.0.join("claude.rs"), STAND_IN_CLAUDE).unwrap();
+    build(
+        &root.0.join("claude.rs"),
+        &bin.join(format!("claude{}", std::env::consts::EXE_SUFFIX)),
+    );
+    let path = std::env::join_paths([bin.clone(), sandbox().bin.clone()]).unwrap();
+    let run = |dir: &Path, with_claude: bool, args: &[&str]| {
+        let mut command = confined(env!("CARGO_BIN_EXE_specpnt"));
+        if with_claude {
+            command.env("PATH", &path);
+        }
+        command
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("SPECPNT_TEST_OS_HOME", &home)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).to_string();
+    let err = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).to_string();
+    let calls = || fs::read_to_string(home.join("claude-calls.log")).unwrap_or_default();
+
+    // Without --run it prints the line and changes nothing.
+    let printed = run(&work, true, &["install", "mcp-claude-code"]);
+    assert!(printed.status.success(), "{}", err(&printed));
+    assert_eq!(out(&printed), "claude mcp add --scope user specpnt -- specpnt mcp\n");
+    let printed = run(
+        &work,
+        true,
+        &["install", "mcp-claude-code", "--allow-content", "--deny-push"],
+    );
+    assert_eq!(
+        out(&printed),
+        "claude mcp add --scope user specpnt -- specpnt mcp --allow-content --deny-push\n\
+         specpnt config set spec --allow content\n"
+    );
+    let json = run(
+        &work,
+        true,
+        &["--json", "install", "mcp-claude-code", "--allow-content"],
+    );
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        value["line"],
+        "claude mcp add --scope user specpnt -- specpnt mcp --allow-content"
+    );
+    assert_eq!(value["allowance"], "specpnt config set spec --allow content");
+    assert_eq!(calls(), "");
+
+    // No claude: one sentence, the line printed, non-zero.
+    let missing = run(&work, false, &["install", "mcp-claude-code", "--run"]);
+    assert!(!missing.status.success());
+    assert!(
+        out(&missing).contains("claude mcp add --scope user specpnt -- specpnt mcp"),
+        "{}",
+        out(&missing)
+    );
+    assert!(
+        err(&missing).contains("claude") && err(&missing).trim().lines().count() == 1,
+        "{}",
+        err(&missing)
+    );
+
+    // --run performs exactly the printed line, and nothing else.
+    let ran = run(&work, true, &["install", "mcp-claude-code", "--allow-content", "--run"]);
+    assert!(ran.status.success(), "{}", err(&ran));
+    assert_eq!(calls(), "mcp add --scope user specpnt -- specpnt mcp --allow-content\n");
+    assert!(out(&ran).contains("user scope"), "{}", out(&ran));
+    assert!(
+        out(&ran).contains("specpnt config set spec --allow content"),
+        "{}",
+        out(&ran)
+    );
+    assert!(
+        !home.join("specpnt").join("allow.ini").exists(),
+        "install sets no allowance"
+    );
+
+    // Identical: said, unchanged, exit 0.
+    let again = run(&work, true, &["install", "mcp-claude-code", "--allow-content", "--run"]);
+    assert!(again.status.success(), "{}", err(&again));
+    assert!(out(&again).contains("already registered"), "{}", out(&again));
+    assert_eq!(calls().lines().count(), 1);
+
+    // Different: both shown, refused, unchanged.
+    let differs = run(&work, true, &["install", "mcp-claude-code", "--run"]);
+    assert!(!differs.status.success());
+    assert!(
+        err(&differs).contains("specpnt mcp --allow-content") && err(&differs).contains("--replace"),
+        "{}",
+        err(&differs)
+    );
+    assert_eq!(calls().lines().count(), 1);
+
+    // --replace removes and adds at that scope only.
+    let replaced = run(&work, true, &["install", "mcp-claude-code", "--run", "--replace"]);
+    assert!(replaced.status.success(), "{}", err(&replaced));
+    assert_eq!(
+        calls(),
+        "mcp add --scope user specpnt -- specpnt mcp --allow-content\n\
+         mcp remove --scope user specpnt\n\
+         mcp add --scope user specpnt -- specpnt mcp\n"
+    );
+
+    // A per-project entry that would win here is named and left alone.
+    let entry = r#"{"mcpServers":{"specpnt":{"command":"specpnt","args":["mcp","--deny-accept"]}}}"#;
+    fs::write(work.join(".mcp.json"), entry).unwrap();
+    let shadowed = run(&work, true, &["install", "mcp-claude-code", "--run"]);
+    assert!(shadowed.status.success(), "{}", err(&shadowed));
+    assert!(out(&shadowed).contains(".mcp.json"), "{}", out(&shadowed));
+    assert_eq!(fs::read_to_string(work.join(".mcp.json")).unwrap(), entry);
+    assert_eq!(calls().lines().count(), 3);
+
+    // --scope project registers in the folder it runs in.
+    let project = run(
+        &other,
+        true,
+        &["install", "mcp-claude-code", "--scope", "project", "--run"],
+    );
+    assert!(project.status.success(), "{}", err(&project));
+    assert!(
+        calls().ends_with("mcp add --scope project specpnt -- specpnt mcp\n"),
+        "{}",
+        calls()
+    );
+    assert!(other.join(".mcp.json").is_file());
 }
