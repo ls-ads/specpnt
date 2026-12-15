@@ -8,10 +8,11 @@ specpnt mcp --deny-accept     # without accepting, or marking the owner's own wo
 specpnt mcp --deny-push       # without pushing the spec repository (also off where it has no remote)
 specpnt config set spec --allow content         # the per-user half of content: you type the project's name
 specpnt config set spec --deny accept,push      # turn powers off for this spec; no agent turns them back on
-specpnt install mcp-claude-code --run           # register once per machine (without --run: print the line)
-specpnt install mcp-claude-code --run --allow-content   # the same, with content's launch flag
-specpnt install mcp-claude-code --scope project --run   # registered in this folder only
-specpnt install mcp-claude-code --run --replace # replace a different specpnt registration at that scope
+specpnt install mcp-claude-code                 # register once per machine
+specpnt install mcp-claude-code --allow-content # the same, with content's launch flag
+specpnt install mcp-claude-code --print         # show the line and change nothing (add --json for the family's fields)
+specpnt install mcp-claude-code --scope project # registered in this folder only
+specpnt install mcp-claude-code --replace       # replace a different specpnt registration at that scope
 specpnt install claude-md     # a CLAUDE.md section telling agents to use specpnt
 ```
 

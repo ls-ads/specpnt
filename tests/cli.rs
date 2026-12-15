@@ -1557,12 +1557,13 @@ fn main() {
 }
 "#;
 
-/// A21, MCP-018: one install command prints the registration, or with
-/// `--run` performs exactly it; an identical one changes nothing, a
-/// different one is refused unless `--replace`, and a per-project entry
-/// that would win here is named and left alone.
+/// A21, MCP-018: the bare install command registers exactly its line;
+/// `--print` shows it and changes nothing; an identical registration is
+/// left alone, a different one refused unless `--replace`, and a
+/// per-project entry that wins here is named and left alone. Plain output
+/// is paste-ready lines and `#` lines; JSON has the family's fields.
 #[test]
-fn one_install_command_prints_or_registers() {
+fn one_install_command_registers_or_prints() {
     let root = Folder::new("install-run");
     let (bin, home, work, other) = (
         root.0.join("bin"),
@@ -1595,56 +1596,106 @@ fn one_install_command_prints_or_registers() {
     };
     let out = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).to_string();
     let err = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).to_string();
+    let json = |o: &std::process::Output| -> serde_json::Value { serde_json::from_slice(&o.stdout).unwrap() };
     let calls = || fs::read_to_string(home.join("claude-calls.log")).unwrap_or_default();
+    // Every plain line is a comment or a line to paste, naming the tool bare.
+    let plain = |text: &str| {
+        for line in text.lines() {
+            assert!(
+                line.starts_with('#') || line.starts_with("claude mcp ") || line.starts_with("specpnt config "),
+                "not a comment or a line to paste: {line:?}\n{text}"
+            );
+        }
+    };
+    let line = "claude mcp add --scope user specpnt -- specpnt mcp --allow-content";
 
-    // Without --run it prints the line and changes nothing.
-    let printed = run(&work, true, &["install", "mcp-claude-code"]);
+    // --print shows and changes nothing.
+    let printed = run(&work, true, &["install", "mcp-claude-code", "--print"]);
     assert!(printed.status.success(), "{}", err(&printed));
-    assert_eq!(out(&printed), "claude mcp add --scope user specpnt -- specpnt mcp\n");
+    plain(&out(&printed));
+    assert!(
+        out(&printed)
+            .lines()
+            .any(|l| l == "claude mcp add --scope user specpnt -- specpnt mcp"),
+        "{}",
+        out(&printed)
+    );
     let printed = run(
         &work,
         true,
-        &["install", "mcp-claude-code", "--allow-content", "--deny-push"],
+        &[
+            "install",
+            "mcp-claude-code",
+            "--print",
+            "--allow-content",
+            "--deny-push",
+        ],
     );
-    assert_eq!(
-        out(&printed),
-        "claude mcp add --scope user specpnt -- specpnt mcp --allow-content --deny-push\n\
-         specpnt config set spec --allow content\n"
+    plain(&out(&printed));
+    assert!(
+        out(&printed).lines().any(|l| l == format!("{line} --deny-push")),
+        "{}",
+        out(&printed)
     );
-    let json = run(
+    assert!(
+        out(&printed)
+            .lines()
+            .any(|l| l == "specpnt config set spec --allow content"),
+        "{}",
+        out(&printed)
+    );
+    let value = json(&run(
         &work,
         true,
-        &["--json", "install", "mcp-claude-code", "--allow-content"],
-    );
-    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        &["--json", "install", "mcp-claude-code", "--print", "--allow-content"],
+    ));
+    assert_eq!(value["target"], "mcp-claude-code");
+    assert_eq!(value["scope"], "user");
+    assert_eq!(value["line"], line);
     assert_eq!(
-        value["line"],
-        "claude mcp add --scope user specpnt -- specpnt mcp --allow-content"
+        value["command"],
+        serde_json::json!([
+            "claude",
+            "mcp",
+            "add",
+            "--scope",
+            "user",
+            "specpnt",
+            "--",
+            "specpnt",
+            "mcp",
+            "--allow-content"
+        ])
     );
     assert_eq!(value["allowance"], "specpnt config set spec --allow content");
+    assert_eq!(value["status"], "printed");
+    assert!(value["existing"].is_null() && value["said"].is_null(), "{value}");
     assert_eq!(calls(), "");
 
     // No claude: one sentence, the line printed, non-zero.
-    let missing = run(&work, false, &["install", "mcp-claude-code", "--run"]);
+    let missing = run(&work, false, &["install", "mcp-claude-code", "--allow-content"]);
     assert!(!missing.status.success());
-    assert!(
-        out(&missing).contains("claude mcp add --scope user specpnt -- specpnt mcp"),
-        "{}",
-        out(&missing)
-    );
+    assert!(out(&missing).lines().any(|l| l == line), "{}", out(&missing));
     assert!(
         err(&missing).contains("claude") && err(&missing).trim().lines().count() == 1,
         "{}",
         err(&missing)
     );
 
-    // --run performs exactly the printed line, and nothing else.
-    let ran = run(&work, true, &["install", "mcp-claude-code", "--allow-content", "--run"]);
+    // The bare command performs exactly the line, and nothing else.
+    let ran = run(&work, true, &["install", "mcp-claude-code", "--allow-content"]);
     assert!(ran.status.success(), "{}", err(&ran));
-    assert_eq!(calls(), "mcp add --scope user specpnt -- specpnt mcp --allow-content\n");
-    assert!(out(&ran).contains("user scope"), "{}", out(&ran));
+    assert_eq!(calls(), format!("{}\n", &line["claude ".len()..]));
+    plain(&out(&ran));
     assert!(
-        out(&ran).contains("specpnt config set spec --allow content"),
+        out(&ran).contains("user scope") && out(&ran).lines().any(|l| l == line),
+        "{}",
+        out(&ran)
+    );
+    assert!(
+        out(&ran)
+            .lines()
+            .any(|l| l == "specpnt config set spec --allow content"),
         "{}",
         out(&ran)
     );
@@ -1653,24 +1704,32 @@ fn one_install_command_prints_or_registers() {
         "install sets no allowance"
     );
 
-    // Identical: said, unchanged, exit 0.
-    let again = run(&work, true, &["install", "mcp-claude-code", "--allow-content", "--run"]);
+    // Identical: said, unchanged, exit 0; --run is accepted and changes nothing.
+    let again = run(
+        &work,
+        true,
+        &["--json", "install", "mcp-claude-code", "--allow-content", "--run"],
+    );
     assert!(again.status.success(), "{}", err(&again));
-    assert!(out(&again).contains("already registered"), "{}", out(&again));
+    assert_eq!(json(&again)["status"], "unchanged");
+    assert!(json(&again)["said"].as_str().unwrap().contains("already registered"));
     assert_eq!(calls().lines().count(), 1);
 
-    // Different: both shown, refused, unchanged.
-    let differs = run(&work, true, &["install", "mcp-claude-code", "--run"]);
+    // Different: both shown, refused, unchanged; with --print, noted and exit 0.
+    let differs = run(&work, true, &["--json", "install", "mcp-claude-code"]);
     assert!(!differs.status.success());
-    assert!(
-        err(&differs).contains("specpnt mcp --allow-content") && err(&differs).contains("--replace"),
-        "{}",
-        err(&differs)
-    );
+    let value = json(&differs);
+    assert_eq!(value["status"], "refused");
+    assert_eq!(value["existing"], "specpnt mcp --allow-content");
+    assert!(value["said"].as_str().unwrap().contains("--replace"), "{value}");
+    let looked = run(&work, true, &["install", "mcp-claude-code", "--print"]);
+    assert!(looked.status.success(), "{}", err(&looked));
+    plain(&out(&looked));
+    assert!(out(&looked).contains("specpnt mcp --allow-content"), "{}", out(&looked));
     assert_eq!(calls().lines().count(), 1);
 
     // --replace removes and adds at that scope only.
-    let replaced = run(&work, true, &["install", "mcp-claude-code", "--run", "--replace"]);
+    let replaced = run(&work, true, &["install", "mcp-claude-code", "--replace"]);
     assert!(replaced.status.success(), "{}", err(&replaced));
     assert_eq!(
         calls(),
@@ -1682,18 +1741,15 @@ fn one_install_command_prints_or_registers() {
     // A per-project entry that would win here is named and left alone.
     let entry = r#"{"mcpServers":{"specpnt":{"command":"specpnt","args":["mcp","--deny-accept"]}}}"#;
     fs::write(work.join(".mcp.json"), entry).unwrap();
-    let shadowed = run(&work, true, &["install", "mcp-claude-code", "--run"]);
+    let shadowed = run(&work, true, &["install", "mcp-claude-code"]);
     assert!(shadowed.status.success(), "{}", err(&shadowed));
+    plain(&out(&shadowed));
     assert!(out(&shadowed).contains(".mcp.json"), "{}", out(&shadowed));
     assert_eq!(fs::read_to_string(work.join(".mcp.json")).unwrap(), entry);
     assert_eq!(calls().lines().count(), 3);
 
     // --scope project registers in the folder it runs in.
-    let project = run(
-        &other,
-        true,
-        &["install", "mcp-claude-code", "--scope", "project", "--run"],
-    );
+    let project = run(&other, true, &["install", "mcp-claude-code", "--scope", "project"]);
     assert!(project.status.success(), "{}", err(&project));
     assert!(
         calls().ends_with("mcp add --scope project specpnt -- specpnt mcp\n"),
@@ -1701,4 +1757,12 @@ fn one_install_command_prints_or_registers() {
         calls()
     );
     assert!(other.join(".mcp.json").is_file());
+
+    // --run is gone from help.
+    let help = run(&work, false, &["install", "--help"]);
+    assert!(
+        !out(&help).contains("--run") && out(&help).contains("--print"),
+        "{}",
+        out(&help)
+    );
 }

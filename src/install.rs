@@ -63,101 +63,227 @@ impl Launch {
     }
 }
 
-/// The exact `claude mcp add` line for this scope and these flags.
-pub fn claude_line(scope: Scope, launch: &Launch) -> String {
-    format!(
-        "claude mcp add --scope {} specpnt -- specpnt {}",
+/// The exact `claude mcp add` command for this scope and these flags.
+pub fn claude_command(scope: Scope, launch: &Launch) -> Vec<String> {
+    let head = [
+        "claude",
+        "mcp",
+        "add",
+        "--scope",
         scope.name(),
-        launch.args().join(" ")
+        "specpnt",
+        "--",
+        "specpnt",
+    ];
+    head.iter().map(|w| w.to_string()).chain(launch.args()).collect()
+}
+
+/// What `install` did or would do, in the family's one shape (A21): read
+/// by a person as plain lines, or by a program as JSON.
+#[derive(Debug)]
+pub struct Report {
+    pub target: String,
+    pub scope: Scope,
+    /// The registration command, for Claude Code; none for opencode.
+    pub command: Option<Vec<String>>,
+    /// opencode's block to paste, which specpnt does not write.
+    pub opencode: Option<String>,
+    pub allowance: Option<&'static str>,
+    /// printed, registered, unchanged, replaced or refused.
+    pub status: &'static str,
+    /// A different registration found at that scope.
+    pub existing: Option<String>,
+    /// The one sentence saying what happened.
+    pub said: Option<String>,
+    /// Registrations that win in this folder, each in one sentence.
+    pub notes: Vec<String>,
+}
+
+impl Report {
+    pub fn line(&self) -> Option<String> {
+        self.command.as_ref().map(|c| c.join(" "))
+    }
+
+    pub fn refused(&self) -> bool {
+        self.status == "refused"
+    }
+
+    pub fn json(&self) -> Value {
+        serde_json::json!({
+            "target": self.target,
+            "scope": self.scope.name(),
+            "line": self.line(),
+            "command": self.command,
+            "allowance": self.allowance,
+            "status": self.status,
+            "existing": self.existing,
+            "said": self.said,
+            "notes": self.notes,
+            "opencode": self.opencode,
+        })
+    }
+
+    /// Lines to paste stand alone; every other line starts with `#`. A
+    /// refusal's sentence goes to standard error, so it is not here.
+    pub fn plain(&self) -> String {
+        let mut text = String::new();
+        if let (Some(said), false) = (&self.said, self.refused()) {
+            text.push_str(&format!("# {said}\n"));
+        }
+        for note in &self.notes {
+            text.push_str(&format!("# {note}\n"));
+        }
+        if let Some(block) = &self.opencode {
+            text.push_str(block);
+        }
+        if let Some(line) = self.line() {
+            let heading = match (self.status, &self.existing) {
+                ("printed", Some(existing)) => Some(format!(
+                    "# specpnt is registered now as `{existing}`; installing this would be refused without --replace:"
+                )),
+                ("printed", None) => Some(format!(
+                    "# Register the server with Claude Code at {} scope: {}:",
+                    self.scope.name(),
+                    reach(self.scope)
+                )),
+                ("refused", Some(_)) => Some("# Not run; add --replace to replace the registration with:".into()),
+                ("refused", None) => Some("# Run this once Claude Code is installed:".into()),
+                _ => None,
+            };
+            if let Some(heading) = heading {
+                text.push_str(&heading);
+                text.push('\n');
+            }
+            text.push_str(&line);
+            text.push('\n');
+        }
+        if let Some(allowance) = self.allowance {
+            text.push_str(&format!(
+                "# Then, in each project whose spec agents may read, allow content:\n{allowance}\n"
+            ));
+        }
+        text
+    }
+}
+
+fn reach(scope: Scope) -> &'static str {
+    match scope {
+        Scope::User => "every session of yours can use it",
+        Scope::Project => "sessions in this folder can use it",
+    }
+}
+
+/// `install` for an agent harness (A21): register, or with `print` show
+/// what it would do and change nothing.
+pub fn install(
+    target: &str,
+    scope: Scope,
+    launch: &Launch,
+    print: bool,
+    replace: bool,
+    folder: &Path,
+) -> Result<Report> {
+    let mut report = planned(target, scope, launch)?;
+    if report.opencode.is_some() {
+        if !print {
+            report.said = Some("specpnt does not edit opencode.json: paste the block below into it.".into());
+        }
+        return Ok(report);
+    }
+    let wanted = launch.args();
+    let shown_wanted = format!("specpnt {}", wanted.join(" "));
+    report.notes.extend(shadowing(scope, folder));
+    let found = registered(scope, folder);
+    let same = matches!(&found, Some((c, a)) if c == "specpnt" && *a == wanted);
+    if !same {
+        report.existing = found.as_ref().map(shown);
+    }
+    if print {
+        return Ok(report);
+    }
+    let Some(claude) = find_on_path("claude") else {
+        report.status = "refused";
+        report.said = Some(
+            "`claude` was not found on PATH, so nothing was registered; run the line once Claude Code is installed."
+                .into(),
+        );
+        return Ok(report);
+    };
+    let scope_name = scope.name();
+    if same {
+        report.status = "unchanged";
+        report.said = Some(format!(
+            "specpnt is already registered with Claude Code at {scope_name} scope, exactly so; nothing changed."
+        ));
+        return Ok(report);
+    }
+    if let Some(existing) = &report.existing {
+        if !replace {
+            report.status = "refused";
+            report.said = Some(format!(
+                "specpnt is already registered with Claude Code at {scope_name} scope as `{existing}`, not as \
+                 `{shown_wanted}`; nothing changed: install again with --replace to replace it."
+            ));
+            return Ok(report);
+        }
+        claude_call(&claude, folder, &["mcp", "remove", "--scope", scope_name, "specpnt"])?;
+        report.status = "replaced";
+        report.said = Some(format!(
+            "Replaced specpnt's registration with Claude Code at {scope_name} scope: {}.",
+            reach(scope)
+        ));
+    } else {
+        report.status = "registered";
+        report.said = Some(format!(
+            "Registered specpnt with Claude Code at {scope_name} scope: {}.",
+            reach(scope)
+        ));
+    }
+    let command = report.command.clone().unwrap_or_default();
+    let args: Vec<&str> = command.iter().skip(1).map(String::as_str).collect();
+    claude_call(&claude, folder, &args)?;
+    Ok(report)
+}
+
+/// What would be registered, before reading anything on this machine.
+fn planned(target: &str, scope: Scope, launch: &Launch) -> Result<Report> {
+    let mut report = Report {
+        target: target.to_string(),
+        scope,
+        command: None,
+        opencode: None,
+        allowance: launch.allowance(),
+        status: "printed",
+        existing: None,
+        said: None,
+        notes: Vec::new(),
+    };
+    match target {
+        "mcp-opencode" => report.opencode = Some(opencode_block(scope, launch)),
+        "mcp-claude-code" => report.command = Some(claude_command(scope, launch)),
+        _ => bail!("there is no install target `{target}`: {}", TARGETS.join(", ")),
+    }
+    Ok(report)
+}
+
+fn opencode_block(scope: Scope, launch: &Launch) -> String {
+    let file = match scope {
+        Scope::User => "~/.config/opencode/opencode.json",
+        Scope::Project => "opencode.json, beside the project's spec/ folder",
+    };
+    let command: Vec<String> = std::iter::once("specpnt".to_string())
+        .chain(launch.args())
+        .map(|a| format!("{a:?}"))
+        .collect();
+    format!(
+        "# Paste into {file}:\n{{\n  \"mcp\": {{\n    \"specpnt\": {{ \"type\": \"local\", \"command\": [{}], \"enabled\": true }}\n  }}\n}}\n",
+        command.join(", ")
     )
 }
 
-pub fn snippet(target: &str) -> Result<String> {
-    snippet_for(target, Scope::User, &Launch::default())
-}
-
-pub fn snippet_for(target: &str, scope: Scope, launch: &Launch) -> Result<String> {
-    let allowance = launch.allowance().map(|a| format!("{a}\n")).unwrap_or_default();
-    Ok(match target {
-        "mcp-claude-code" => format!("{}\n{allowance}", claude_line(scope, launch)),
-        "mcp-opencode" => {
-            let file = match scope {
-                Scope::User => "~/.config/opencode/opencode.json",
-                Scope::Project => "opencode.json, beside the project's spec/ folder",
-            };
-            let command: Vec<String> = std::iter::once("specpnt".to_string())
-                .chain(launch.args())
-                .map(|a| format!("{a:?}"))
-                .collect();
-            format!(
-                "# In {file}:\n{{\n  \"mcp\": {{\n    \"specpnt\": {{ \"type\": \"local\", \"command\": [{}], \"enabled\": true }}\n  }}\n}}\n{allowance}",
-                command.join(", ")
-            )
-        }
-        _ => fixed(target)?,
-    })
-}
-
-/// What `install --run` did.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Registered,
-    Replaced,
-    Unchanged,
-}
-
-/// The result of `install mcp-claude-code --run`, for the person and `--json`.
-#[derive(Debug)]
-pub struct Ran {
-    pub outcome: Outcome,
-    /// A registration at a narrower scope that wins in this folder, named
-    /// and left alone.
-    pub shadowed_by: Option<String>,
-}
-
-/// Why `--run` did not register: the caller prints the line and exits
-/// non-zero.
-#[derive(Debug)]
-pub enum Refused {
-    NoClaude,
-    Different { existing: String },
-}
-
-/// Perform the printed line through `claude`, after looking at what is
-/// already registered at that scope.
-pub fn run_claude(
-    scope: Scope,
-    launch: &Launch,
-    replace: bool,
-    folder: &Path,
-) -> Result<std::result::Result<Ran, Refused>> {
-    let Some(claude) = find_on_path("claude") else {
-        return Ok(Err(Refused::NoClaude));
-    };
-    let wanted = launch.args();
-    let shadowed_by = shadowing(scope, folder);
-    let outcome = match registered(scope, folder) {
-        Some((command, args)) if command == "specpnt" && args == wanted => {
-            return Ok(Ok(Ran {
-                outcome: Outcome::Unchanged,
-                shadowed_by,
-            }));
-        }
-        Some(existing) if !replace => {
-            return Ok(Err(Refused::Different {
-                existing: shown(&existing),
-            }));
-        }
-        Some(_) => {
-            claude_call(&claude, folder, &["mcp", "remove", "--scope", scope.name(), "specpnt"])?;
-            Outcome::Replaced
-        }
-        None => Outcome::Registered,
-    };
-    let mut add = vec!["mcp", "add", "--scope", scope.name(), "specpnt", "--", "specpnt"];
-    add.extend(wanted.iter().map(String::as_str));
-    claude_call(&claude, folder, &add)?;
-    Ok(Ok(Ran { outcome, shadowed_by }))
+/// The text `install claude-md` prints.
+pub fn claude_md() -> Result<String> {
+    fixed("claude-md")
 }
 
 fn claude_call(claude: &Path, folder: &Path, args: &[&str]) -> Result<()> {
@@ -232,6 +358,7 @@ fn registered(scope: Scope, folder: &Path) -> Option<(String, Vec<String>)> {
 /// A registration at a narrower scope that takes precedence in this folder
 /// (local over project over user), described in one sentence.
 fn shadowing(scope: Scope, folder: &Path) -> Option<String> {
+    // Read only: the person's own registrations are never changed here.
     let local = claude_config().and_then(|c| read_json(&c)).and_then(|config| {
         let projects = config.get("projects")?.as_object()?;
         let here = folder.to_string_lossy().to_string();
@@ -285,25 +412,29 @@ requirements.
 
 #[cfg(test)]
 mod tests {
-    use super::{Launch, Scope, snippet_for};
+    use super::{Launch, Scope, planned};
 
-    /// A19, A21: by default the one line registers for every project; it
+    // `planned` reads nothing on this machine; the CLI test covers the rest
+    // against a stand-in `claude` in a sandbox home.
+    fn printed(target: &str, scope: Scope, launch: &Launch) -> String {
+        planned(target, scope, launch).unwrap().plain()
+    }
+
+    /// A19, A21: the line registers for every project by default and
     /// carries the flags as `specpnt mcp` spells them.
     #[test]
     fn the_line_is_the_registration_with_the_launch_flags() {
-        let bare = snippet_for("mcp-claude-code", Scope::User, &Launch::default()).unwrap();
-        assert_eq!(bare, "claude mcp add --scope user specpnt -- specpnt mcp\n");
         let launch = Launch {
             allow_content: true,
             deny: vec!["push", "accept"],
         };
-        let project = snippet_for("mcp-claude-code", Scope::Project, &launch).unwrap();
-        assert_eq!(
-            project,
-            "claude mcp add --scope project specpnt -- specpnt mcp --allow-content --deny-accept --deny-push\n\
-             specpnt config set spec --allow content\n"
+        let project = printed("mcp-claude-code", Scope::Project, &launch);
+        assert!(
+            project.lines().any(|l| l
+                == "claude mcp add --scope project specpnt -- specpnt mcp --allow-content --deny-accept --deny-push"),
+            "{project}"
         );
-        let opencode = snippet_for("mcp-opencode", Scope::User, &launch).unwrap();
+        let opencode = printed("mcp-opencode", Scope::User, &launch);
         assert!(opencode.contains("~/.config/opencode/opencode.json"), "{opencode}");
         assert!(
             opencode.contains(r#"["specpnt", "mcp", "--allow-content", "--deny-accept", "--deny-push"]"#),
@@ -321,7 +452,7 @@ mod tests {
                     allow_content,
                     deny: vec![],
                 };
-                let text = snippet_for(target, Scope::User, &launch).unwrap();
+                let text = printed(target, Scope::User, &launch);
                 assert_eq!(text.contains("--allow-content"), allow_content, "{target}: {text}");
                 assert_eq!(text.contains(super::ALLOWANCE), allow_content, "{target}: {text}");
                 assert!(
