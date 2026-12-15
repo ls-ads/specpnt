@@ -1704,11 +1704,11 @@ fn one_install_command_registers_or_prints() {
         "install sets no allowance"
     );
 
-    // Identical: said, unchanged, exit 0; --run is accepted and changes nothing.
+    // Identical: said, unchanged, exit 0.
     let again = run(
         &work,
         true,
-        &["--json", "install", "mcp-claude-code", "--allow-content", "--run"],
+        &["--json", "install", "mcp-claude-code", "--allow-content"],
     );
     assert!(again.status.success(), "{}", err(&again));
     assert_eq!(json(&again)["status"], "unchanged");
@@ -1758,7 +1758,19 @@ fn one_install_command_registers_or_prints() {
     );
     assert!(other.join(".mcp.json").is_file());
 
-    // --run is gone from help.
+    // --run is gone: refused like any unknown flag, on both targets, and
+    // nothing ran.
+    let before = calls();
+    for target in ["mcp-claude-code", "mcp-opencode"] {
+        let refused = run(&work, true, &["install", target, "--run"]);
+        assert!(!refused.status.success(), "{target}: {}", out(&refused));
+        assert!(
+            err(&refused).contains("unexpected argument '--run'"),
+            "{}",
+            err(&refused)
+        );
+    }
+    assert_eq!(calls(), before);
     let help = run(&work, false, &["install", "--help"]);
     assert!(
         !out(&help).contains("--run") && out(&help).contains("--print"),

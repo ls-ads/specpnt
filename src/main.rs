@@ -109,9 +109,6 @@ enum Command {
         /// Replace a different specpnt registration at that scope.
         #[arg(long)]
         replace: bool,
-        /// Accepted from 14 December's form; registering is the default now.
-        #[arg(long, hide = true)]
-        run: bool,
         /// For `git`: the remote to add.
         #[arg(long)]
         remote: Option<String>,
@@ -744,7 +741,6 @@ fn run(args: Args) -> Result<ExitCode> {
             deny_push,
             print,
             replace,
-            run: _,
         } => {
             if target == "git" {
                 let spec = open(&args, "cli")?;

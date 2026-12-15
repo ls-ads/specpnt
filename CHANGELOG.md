@@ -13,7 +13,7 @@
   content's per-spec line is printed for the person to run. Plain output
   is lines to paste and `#` lines; `--json` gives `target`, `scope`,
   `line`, `command`, `allowance`, `status`, `existing` and `said`.
-  `--run`, from the first form, is still accepted and changes nothing.
+  `--run`, from the first form, is removed and refused as unknown.
 - Write, accept and push are on by default for an agent over MCP and for a
   script running the CLI (convention A20); content still needs both the
   `--allow-content` flag and the spec's allowance. `--deny-write`,
