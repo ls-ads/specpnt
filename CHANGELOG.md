@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The `view` command is removed (convention 3.2): `specpnt` alone opens
+  the viewer, and `specpnt view` is refused like any unknown command.
+
 - `specpnt install mcp-claude-code` is the family's one install command
   (convention A21): it registers the server with Claude Code by running
   exactly its `claude mcp add` line, and `--print` shows that line and

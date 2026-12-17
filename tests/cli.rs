@@ -420,6 +420,32 @@ fn the_viewer_does_not_start_without_a_terminal() {
     assert!(said.contains("needs a terminal for its input and output"), "{said}");
 }
 
+/// Convention 3.2: the bare tool opens the viewer and there is no `view`
+/// command; `specpnt view` is refused like any unknown command. The bare
+/// command still reaches the viewer, which a terminal lets start
+/// (main's viewer_may_start test) and its absence stops.
+#[test]
+fn there_is_no_view_command_and_the_bare_tool_opens_the_viewer() {
+    let root = Folder::new("no-view");
+    specpnt(&root.0, &["init", "--name", "demo"]);
+    let refused = confined(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(&root.0)
+        .arg("view")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("unrecognized subcommand 'view'"), "{said}");
+    assert!(!specpnt(&root.0, &["--help"]).contains("\n  view "));
+    let bare = confined(env!("CARGO_BIN_EXE_specpnt"))
+        .current_dir(&root.0)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&bare.stderr).contains("the viewer needs a terminal"));
+}
+
 #[test]
 fn the_mcp_server_answers_on_stdio() {
     let root = Folder::new("mcp");
@@ -954,9 +980,7 @@ fn the_table_the_manifest_and_the_help_agree() {
     }
     // The other way: a CLI command is an operation unless it is for the
     // person only (convention 9) or is setup.
-    let human = [
-        "view", "init", "install", "tools", "rebuild", "author", "mcp", "config", "help",
-    ];
+    let human = ["init", "install", "tools", "rebuild", "author", "mcp", "config", "help"];
     let help = specpnt(&root.0, &["--help"]);
     let commands: Vec<&str> = help
         .lines()

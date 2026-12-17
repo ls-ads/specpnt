@@ -51,8 +51,6 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Open the viewer (the default).
-    View,
     /// Create a spec in a project (or take over its existing spec/ folder and git repository).
     Init {
         /// The project folder (default: the current one).
@@ -705,7 +703,6 @@ fn run(args: Args) -> Result<ExitCode> {
         )
     };
     match command {
-        Command::View => view(&args),
         Command::Init {
             project,
             name,
