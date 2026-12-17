@@ -7,16 +7,23 @@
 //! the CLI's do, so it is validated, versioned, written out and committed
 //! the same way. Long text is edited in the person's own editor. (VIEW-002)
 
+#[cfg(target_family = "wasm")]
+#[path = "../../terminal/view.rs"]
+pub(crate) mod browser;
+#[cfg(not(target_family = "wasm"))]
 pub mod editor;
 pub mod form;
 pub mod theme;
+#[cfg(target_family = "wasm")]
+use browser::{check, editor, inspection, sync};
 
+#[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use ratatui::{
     Frame,
-    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -31,6 +38,8 @@ use crate::{
     store::Revision,
     time, tools,
 };
+#[cfg(not(target_family = "wasm"))]
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use theme::Theme;
 
 const VIEWS: [&str; 6] = ["Requirements", "Decisions", "Roadmap", "Documents", "Areas", "History"];
@@ -338,6 +347,7 @@ impl App {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn run(spec: &mut Spec) -> Result<()> {
     let (theme, problem) = theme::load();
     let mut app = App::new(spec)?;
@@ -383,8 +393,10 @@ pub fn run(spec: &mut Spec) -> Result<()> {
 }
 
 /// The journal file's size and time: one of the two cheap counters below.
+#[cfg(not(target_family = "wasm"))]
 type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
 
+#[cfg(not(target_family = "wasm"))]
 fn journal_stamp(spec: &Spec) -> Stamp {
     std::fs::metadata(spec.home.journal_path())
         .ok()
@@ -396,6 +408,7 @@ fn journal_stamp(spec: &Spec) -> Stamp {
 /// number, which moves when anything writes it, and the journal file's size
 /// and time, which move when a `git pull` brings in revisions. The journal
 /// is read only when they change.
+#[cfg(not(target_family = "wasm"))]
 fn follow(app: &mut App, spec: &mut Spec, journal_seen: &mut Stamp) -> Result<()> {
     let now = journal_stamp(spec);
     if now != *journal_seen {
@@ -518,6 +531,7 @@ fn handle(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
 
 /// Commit the spec's files now, and push them when asked: the `sync`
 /// operation, as the CLI and MCP run it (convention 11.6).
+#[cfg(not(target_family = "wasm"))]
 fn sync(app: &mut App, spec: &mut Spec, push: bool) {
     let message = std::mem::take(&mut app.message);
     let mut args = json!({"push": push});
@@ -542,6 +556,7 @@ fn sync(app: &mut App, spec: &mut Spec, push: bool) {
 }
 
 /// Run `check` and show what it found.
+#[cfg(not(target_family = "wasm"))]
 fn check(app: &mut App, spec: &mut Spec) {
     match tools::call(spec, "check", &json!({})) {
         Ok(value) => {
@@ -572,6 +587,7 @@ fn check(app: &mut App, spec: &mut Spec) {
 }
 
 /// Show the trusted upper bound. Individual MCP processes can restrict it further.
+#[cfg(not(target_family = "wasm"))]
 fn inspection(app: &mut App, spec: &Spec) {
     let dir = &spec.home.dir;
     let mut lines = Vec::new();

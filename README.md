@@ -6,7 +6,7 @@ A specification adapter for people and MCP agents. Share requirements, decisions
 
 **Open by default.** Press **i** to inspect the spec’s local permissions and Git state, then **6gt** for revision history. Agents can write, accept and push by default where configured. For human review, start with --deny-accept --deny-push. Reading private text requires a separate grant.
 
-**One Rust stack.** We aim to reach every operating system and architecture, including the web through WebAssembly. See the [release assets](https://github.com/ls-ads/specpnt/releases) for current builds.
+**One Rust stack.** [Open Specpnt in your browser](https://datapnt.com/playground/specpnt/) to edit a local copy in the Rust viewer compiled to WebAssembly. Export JSON to keep changes. Git, live agent activity and full validation require the desktop app. See [desktop releases](https://github.com/ls-ads/specpnt/releases).
 
 > **Status: alpha.** One pre-release, `v0.1.0-alpha`, rebuilt on every passing change.
 
