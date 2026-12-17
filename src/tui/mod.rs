@@ -571,6 +571,57 @@ fn check(app: &mut App, spec: &mut Spec) {
     }
 }
 
+/// Show the trusted upper bound. Individual MCP processes can restrict it further.
+fn inspection(app: &mut App, spec: &Spec) {
+    let dir = &spec.home.dir;
+    let mut lines = Vec::new();
+    let remote = crate::git::remote_url(dir).is_some();
+    match crate::allow::load() {
+        Ok(entries) => {
+            let entry = crate::allow::find(&entries, dir).cloned().unwrap_or_default();
+            for &power in crate::allow::POWERS {
+                let state = if entry.deny.iter().any(|p| p == power) {
+                    "denied for this spec"
+                } else if power == "content" {
+                    if entry.allow.iter().any(|p| p == power) {
+                        "eligible only with --allow-content"
+                    } else {
+                        "private"
+                    }
+                } else if power == "push" && !remote {
+                    "off (no remote)"
+                } else {
+                    "on by default"
+                };
+                lines.push((format!("{power:<9} {state}"), false));
+            }
+        }
+        Err(_) => lines.push(("Cannot read policy. Check your local allow.ini.".into(), true)),
+    }
+    lines.push((
+        "Launch flags may restrict access. Restart MCP after policy edits.".into(),
+        false,
+    ));
+    lines.push(("Review first: specpnt mcp --deny-accept --deny-push".into(), false));
+    let sync = match crate::git::ahead_behind(dir) {
+        Some((a, b)) => format!("Last known upstream: {a} local commits ahead, {b} behind"),
+        None if remote => "No upstream comparison available".into(),
+        None => "Local only".into(),
+    };
+    lines.push((sync, false));
+    if let Ok(changes) = crate::git::status(dir) {
+        lines.push((format!("{} uncommitted entries", changes.len()), false));
+    }
+    lines.push((
+        "6gt opens History with revision authors. No network request made.".into(),
+        false,
+    ));
+    app.mode = Mode::Report {
+        title: "Agent permissions and sync".into(),
+        lines,
+    };
+}
+
 /// The keys of the normal mode: the family's (convention 11.3 and 11.4)
 /// and this viewer's own.
 fn normal_key(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
@@ -680,6 +731,7 @@ fn normal_key(app: &mut App, spec: &mut Spec, key: KeyEvent) -> Result<bool> {
             }
         }
         KeyCode::Char('c') => check(app, spec),
+        KeyCode::Char('i') => inspection(app, spec),
         KeyCode::Char('m') => {
             app.mode = Mode::Input {
                 prompt: "message for the next change: ".into(),
@@ -1731,6 +1783,7 @@ x            remove the document (its history stays)
 u            undo: the selected item's last change, or the revision
 m            set the message for the next change
 c            check the spec
+i            inspect agent permissions and local Git sync
 s  S         commit the spec's files now; commit and push
 Ctrl-l       redraw and read the spec again
 ?            these keys;  q  Ctrl-c  quit
@@ -2197,6 +2250,11 @@ mod tests {
             ("SAFE-005", "accept SAFE-005 — Settled in review")
         );
         assert!(app.message.is_empty());
+        press(&mut app, &mut spec, "i");
+        assert!(
+            matches!(&app.mode, Mode::Report {lines,..} if lines.iter().any(|(s,_)| s.contains("--deny-accept")) && lines.iter().any(|(s,_)|s.contains("content")))
+        );
+        press(&mut app, &mut spec, "x");
         // c runs check; an area without requirements is reported.
         press(&mut app, &mut spec, "c");
         assert!(matches!(&app.mode, Mode::Report { lines, .. } if lines.iter().any(|(l, _)| l.contains("CORE"))));

@@ -1,5 +1,7 @@
 # For agents
 
+Press **i** in the terminal viewer to inspect the per-spec policy, uncommitted changes and last known upstream state. This reads local state only. Individual server launch flags may narrow access. Start with `specpnt mcp --deny-accept --deny-push` to review decisions and publication yourself. Press **6gt** to follow revision authors.
+
 ```sh
 specpnt mcp                   # write, accept and push are on; no text: ids, statuses and counts
 specpnt mcp --allow-content   # + the spec's text, where the spec also allows it
