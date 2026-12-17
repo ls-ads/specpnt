@@ -1,0 +1,19 @@
+[package]
+name = "specpnt-lab"
+edition = "2024"
+version = "0.1.0"
+publish = false
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["cdylib"]
+path = "lab.rs"
+
+[dependencies]
+anyhow = "1"
+
+[profile.release]
+opt-level = "z"
+panic = "abort"
+lto = true
+strip = true
