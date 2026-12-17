@@ -1,10 +1,10 @@
-# specpnt
+# <img src="docs/icon.svg" width="36" height="36" alt=""> specpnt
 
-specpnt keeps a project's specification as data (requirements, decisions, milestones and documents), for the person who owns the project and the agents who help build it.
+Track requirements, decisions and milestones in a versioned project specification shared with your MCP agent.
 
 > **Status: alpha.** One pre-release, `v0.1.0-alpha`, rebuilt on every passing change.
 
-Part of datapnt, with [gridpnt](https://github.com/ls-ads/gridpnt), [storypnt](https://github.com/ls-ads/storypnt), [filepnt](https://github.com/ls-ads/filepnt) and [modelpnt](https://github.com/ls-ads/modelpnt).
+Part of [datapnt](https://datapnt.com/tools/), with [gridpnt](https://github.com/ls-ads/gridpnt), [filepnt](https://github.com/ls-ads/filepnt), [webpnt](https://github.com/ls-ads/webpnt), [storypnt](https://github.com/ls-ads/storypnt), [modelpnt](https://github.com/ls-ads/modelpnt).
 
 ![The viewer showing a made-up project's requirements in three areas and two milestones, each with its status and priority, and the selected requirement in detail below](docs/images/viewer.svg)
 
